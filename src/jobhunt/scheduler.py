@@ -115,10 +115,18 @@ class ScanReport:
         }
 
 
-# Platforms that may rate-limit all their tenants together (one source IP): cap how many of
-# their companies are fetched at once, across hosts. Eightfold answered 429 on two tenants
-# in the same scan (2026-11-23).
-ATS_CONCURRENCY = {"eightfold": 3}
+# Platforms whose companies each have their own host but may be rate-limited together (one
+# source IP): cap how many of their companies are fetched at once, across hosts. Eightfold
+# answered 429 on two tenants in one scan (2026-11-23); Workday 429'd ~55 tenants in one scan
+# (2026-12-01). Every ATS with several hosts needs an entry (tests/test_scheduler.py checks).
+# Any 429 on one host of a listed platform drops its cap to 1 for the rest of the scan.
+ATS_CONCURRENCY = {
+    "eightfold": 3,
+    **{a: 2 for a in (
+        "workday", "oraclehcm", "icims", "phenom", "avature", "radancy", "successfactors",
+        "successfactors_sitemap", "jazzhr", "bamboohr", "pinpoint", "recruitee",
+    )},
+}
 
 
 @dataclass
@@ -129,6 +137,7 @@ class _Host:
     next_ok: float = 0.0
     adapted: bool = False
     tripped: bool = False
+    ats: str = ""
 
 
 def fetch_concurrently(
@@ -156,6 +165,7 @@ def fetch_concurrently(
     deadline_at = None if not deadline_seconds else clock() + deadline_seconds
     hosts: dict[str, _Host] = {}
     ats_inflight: dict[str, int] = {}
+    ats_hit: set[str] = set()  # capped platforms that saw a 429 this scan
     pending = list(enumerate(companies))
     running: dict = {}
 
@@ -181,6 +191,8 @@ def fetch_concurrently(
             for h, st in hosts.items():
                 if not st.adapted and stats.count(h, "429") > 0:
                     st.adapted, st.cap, st.mult = True, 1, 2.0
+                    if st.ats in ATS_CONCURRENCY:
+                        ats_hit.add(st.ats)
                 if not st.tripped and stats.consecutive(h) >= pol.breaker_threshold:
                     st.tripped = True
                     report.breaker_hosts.append(h)
@@ -204,9 +216,10 @@ def fetch_concurrently(
             while len(running) < workers and i < len(pending):
                 idx, company = pending[i]
                 h = host_key(company)
-                st = hosts.setdefault(h, _Host(cap=base_cap))
                 ats = company.ats or ""
-                if st.inflight >= st.cap or ats_inflight.get(ats, 0) >= ATS_CONCURRENCY.get(ats, workers):
+                st = hosts.setdefault(h, _Host(cap=base_cap, ats=ats))
+                ats_cap = 1 if ats in ats_hit else ATS_CONCURRENCY.get(ats, workers)
+                if st.inflight >= st.cap or ats_inflight.get(ats, 0) >= ats_cap:
                     i += 1
                 elif now < st.next_ok:
                     soonest = st.next_ok if soonest is None else min(soonest, st.next_ok)

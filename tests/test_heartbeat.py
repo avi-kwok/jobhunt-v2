@@ -209,3 +209,14 @@ def test_heartbeat_without_admin_webhook_posts_nothing(monkeypatch, tmp_path):
     result = runner.invoke(cli.app, ["heartbeat", "--db", db])
     assert result.exit_code == 0 and "ADMIN_WEBHOOK_URL" in result.output
     assert called == []
+
+
+def test_heartbeat_halted_field_has_count_first(monkeypatch, tmp_path):
+    halted = tmp_path / "halted.json"
+    monkeypatch.setattr(cli, "HALTED_PATH", halted)
+    out = _run_heartbeat_no_notify(monkeypatch, tmp_path, cron_age_min=10).output
+    assert "none" in out
+    halted.write_text(json.dumps({"Zed": {}, "Acme": {}}))
+    (tmp_path / "second").mkdir()
+    out = _run_heartbeat_no_notify(monkeypatch, tmp_path / "second", cron_age_min=10).output
+    assert "2: Acme, Zed" in out

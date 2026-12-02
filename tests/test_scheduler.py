@@ -349,3 +349,43 @@ def test_heartbeat_rate_limit_field_and_escalation(monkeypatch, tmp_path):
     assert bad["title"].startswith("🟡") and bad["color"] != ok["color"]
     old = _heartbeat(monkeypatch, tmp_path, {})
     assert old["fields"]["Rate limits (last scan)"] == "n/a"
+
+
+def _wd(n):
+    return [CompanyConfig(name=f"w{i}", ats="workday", tenant=f"t{i}", wd="wd5", site="s") for i in range(n)]
+
+
+def test_workday_capped_across_tenant_hosts(conn):
+    probe = Probe(sleep=0.05)
+    run(conn, pol(max_workers=6), _wd(8), probe)
+    assert scheduler.ATS_CONCURRENCY["workday"] == 2
+    assert probe.max_all == 2 and len(probe.max) == 8  # eight hosts, never more than two at once
+
+
+def test_429_on_one_workday_host_drops_the_platform_cap_to_one(conn):
+    live, peak_after = [], []
+
+    def hook(company, host):
+        if company.name == "w0":
+            base.STATS.record_response(host, 429)
+        elif company.name != "w1":
+            with probe.lock:
+                live.append(company.name)
+                peak_after.append(len(live))
+            time.sleep(0.05)
+            with probe.lock:
+                live.remove(company.name)
+
+    probe = Probe(sleep=0.05, hook=hook)
+    run(conn, pol(max_workers=6, breaker_threshold=50), _wd(6), probe)
+    assert peak_after and max(peak_after) == 1  # w2..w5 ran one at a time after w0's 429
+
+
+def test_every_multi_host_ats_has_a_concurrency_cap():
+    hosts: dict[str, set[str]] = {}
+    for c in load_config().companies:
+        if c.ats:
+            hosts.setdefault(c.ats, set()).add(scheduler.host_key(c))
+    uncapped = {a for a, h in hosts.items() if len(h) > 1 and a not in scheduler.ATS_CONCURRENCY}
+    assert not uncapped, f"add to scheduler.ATS_CONCURRENCY: {sorted(uncapped)}"
+    assert set(scheduler._TENANT_DOMAINS) <= set(scheduler.ATS_CONCURRENCY)

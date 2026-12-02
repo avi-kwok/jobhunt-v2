@@ -6,6 +6,7 @@ import json
 import os
 import random
 import subprocess
+import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -31,7 +32,8 @@ app = typer.Typer(
     # webhook URLs and the secret key, and cron mails/logs would keep them.
     pretty_exceptions_show_locals=False,
 )
-console = Console()
+# Under cron (no TTY) rich wraps at 80 columns, which splits log lines in worker.log.
+console = Console(width=None if sys.stdout.isatty() else 400)
 
 # One resolved .env (cwd-based) shared with security.audit()/preflight().
 security.load_env()
@@ -43,12 +45,17 @@ CRON_LOG_PATH = LOGS_DIR / "worker.log"
 # shell opens the redirect before running the command), so a stale
 # mtime is the reliable "the box/scheduler is dead" signal.
 CRON_STALE_MINUTES = 90
-# Companies whose fetch failed on HTTP 429. Scans skip them until an admin runs
-# `jobhunt halted resume NAME`. Other companies, same host included, keep polling.
+# Companies whose fetch failed on HTTP 429. Scans skip them until HALT_AUTO_RESUME has passed
+# or an admin runs `jobhunt halted resume NAME` (or `--all`). Other companies, same host
+# included, keep polling.
 HALTED_PATH = LOGS_DIR / "halted_companies.json"
+HALT_AUTO_RESUME = timedelta(hours=1)
+HALT_TEXT = f"{int(HALT_AUTO_RESUME.total_seconds() // 3600)} h"  # shown in every halt message
 # Last early-warning ping per host: a host answering 429 that we still got through
 # (retries worked) pings #jobhunt-admin at most once per RATE_WARN_COOLDOWN.
 RATE_WARN_PATH = LOGS_DIR / "rate_warnings.json"
+RATE_HISTORY_PATH = LOGS_DIR / "rate_history.jsonl"  # one line per scan: 429s per host + halts
+RATE_HISTORY_MAX_LINES = 2000  # ~6 weeks at 48 scans/day
 RATE_LAST_429_PATH = LOGS_DIR / "rate_last_429.json"  # hosts that answered 429 in the previous scan
 RATE_WARN_MIN_429 = 3  # one or two 429s a retry fixed are noise, unless they repeat next scan
 RATE_WARN_COOLDOWN = timedelta(hours=24)
@@ -259,12 +266,18 @@ def scan(
     prev = _read_last_run() or {}
     resolved = pipeline.deferred_first(resolved, prev.get("deferred") or [])
     halted = _read_json(HALTED_PATH)
+    expired = [n for n, info in halted.items() if _halt_expired(info)]
+    if expired:
+        for n in expired:
+            del halted[n]
+        _write_json(HALTED_PATH, halted)
+        console.print(f"[green]Halt expired after {HALT_TEXT}, polling again: {escape(', '.join(expired))}[/]")
     held = [c.name for c in resolved if c.name in halted]
     if held:
         resolved = [c for c in resolved if c.name not in halted]
         console.print(
             f"[yellow]Rate-limit halt: skipping {', '.join(held)}. "
-            "Run `jobhunt halted resume NAME` after review.[/]"
+            f"They resume automatically {HALT_TEXT} after the halt, or run `jobhunt halted resume NAME`.[/]"
         )
 
     # Cheap .env protections (perms, not git-tracked). No API key is needed.
@@ -983,6 +996,28 @@ def _admin_status(title: str, fields: list[tuple[str, str]], color: int) -> bool
         return False
 
 
+def _halt_expired(info: dict) -> bool:
+    """True when a halt is older than HALT_AUTO_RESUME; a missing/unparseable `since` counts as old."""
+    try:
+        since = datetime.fromisoformat(str((info or {}).get("since", "")))
+        if since.tzinfo is None:
+            since = since.replace(tzinfo=timezone.utc)
+        return datetime.now(timezone.utc) - since >= HALT_AUTO_RESUME
+    except ValueError:
+        return True
+
+
+def _append_rate_history(entry: dict) -> None:
+    """Append one scan line to RATE_HISTORY_PATH, keeping the last RATE_HISTORY_MAX_LINES."""
+    try:
+        RATE_HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+        lines = RATE_HISTORY_PATH.read_text().splitlines() if RATE_HISTORY_PATH.exists() else []
+        lines = (lines + [json.dumps(entry)])[-RATE_HISTORY_MAX_LINES:]
+        RATE_HISTORY_PATH.write_text("\n".join(lines) + "\n")
+    except OSError as exc:  # best-effort, like the other state files
+        console.print(f"[red]Could not save {RATE_HISTORY_PATH}:[/] {escape(str(exc))}")
+
+
 def _rate_limit_followup(report: scheduler.ScanReport, companies: list, halted: dict) -> None:
     """Halt (silently) each company whose fetch failed on 429; warn admin about hosts that
     answered 429 but still served us, before any of their companies gets halted. A warning
@@ -993,14 +1028,24 @@ def _rate_limit_followup(report: scheduler.ScanReport, companies: list, halted: 
         for name, host in failed.items():
             halted[name] = {"since": now.isoformat(), "host": host}
         _write_json(HALTED_PATH, halted)
-        console.print(f"[yellow]Rate limited, halted until resumed: {', '.join(failed)}[/]")
+        console.print(f"[yellow]Rate limited, halted for {HALT_TEXT}: {escape(', '.join(failed))}[/]")
+        n = len(failed)
+        _admin_status(f"🛑 Halted {n} compan{'y' if n == 1 else 'ies'} (HTTP 429)", [
+            ("Companies", ", ".join(failed)[:1024]),
+            ("Hosts", ", ".join(sorted(set(failed.values())))[:1024]),
+            ("What happens", f"They are skipped and auto-resume after {HALT_TEXT}, or run "
+                             "`jobhunt halted resume --all` now."),
+        ], 0xE74C3C)
     warned = _read_json(RATE_WARN_PATH)
     last = _read_json(RATE_LAST_429_PATH)
     now_429 = {h: int(c.get("429", 0)) for h, c in report.hosts.items() if int(c.get("429", 0))}
+    _append_rate_history({"ts": now.isoformat(), "hosts": now_429, "halted": list(failed),
+                          "halted_hosts": list(failed.values())})
     if now_429 != last:
         _write_json(RATE_LAST_429_PATH, now_429)
     sent = False
-    for host, n429 in sorted(now_429.items()):
+    # a scan that halted companies sends only the red ping; it supersedes the yellow warnings
+    for host, n429 in ([] if failed else sorted(now_429.items())):
         names = [c.name for c in companies if scheduler.host_key(c) == host and c.name not in failed]
         if not names or (n429 < RATE_WARN_MIN_429 and host not in last):
             continue
@@ -1015,21 +1060,21 @@ def _rate_limit_followup(report: scheduler.ScanReport, companies: list, halted: 
             ("This scan", f"{n429} x 429, retries still got through"
                           + (f" (previous scan: {last[host]} x 429)" if host in last else "")),
             ("Companies", ", ".join(names)[:1024]),
-            ("If it gets worse", "A company whose fetch fails on 429 is skipped until you run "
-                                 "`jobhunt halted resume NAME`. Other companies keep polling."),
+            ("If it gets worse", f"A company whose fetch fails on 429 is skipped for {HALT_TEXT} (or until "
+                                 "`jobhunt halted resume NAME`). Other companies keep polling."),
         ], 0xF1C40F):
             warned[host], sent = now.isoformat(), True
     if sent:
         _write_json(RATE_WARN_PATH, warned)
 
 
-halted_app = typer.Typer(help="Companies halted after a rate limit (admin).", no_args_is_help=True)
+halted_app = typer.Typer(help=f"Companies halted after a rate limit; they auto-resume after {HALT_TEXT} (admin).", no_args_is_help=True)
 app.add_typer(halted_app, name="halted")
 
 
 @halted_app.command("list")
 def halted_list() -> None:
-    """Companies scans currently skip after their fetch failed on HTTP 429."""
+    """Companies scans skip after a fetch failed on HTTP 429 (auto-resume 1 h after the halt)."""
     halted = _read_json(HALTED_PATH)
     if not halted:
         console.print("No halted companies.")
@@ -1042,10 +1087,53 @@ def halted_list() -> None:
     console.print(table)
 
 
+@halted_app.command("history")
+def halted_history(days: int = typer.Option(7, "--days", help="Window in days.")) -> None:
+    """Hosts ranked by 429s over the last N days (from logs/rate_history.jsonl)."""
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    stats: dict[str, list[int]] = {}  # host -> [total 429s, scans with 429, times halted]
+    try:
+        raw = RATE_HISTORY_PATH.read_text().splitlines()
+    except OSError:
+        raw = []
+    for line in raw:
+        try:
+            e = json.loads(line)
+            if datetime.fromisoformat(e["ts"]) < cutoff:
+                continue
+            for h, n in e.get("hosts", {}).items():
+                row = stats.setdefault(h, [0, 0, 0])
+                row[0] += int(n)
+                row[1] += 1
+            for h in e.get("halted_hosts", []):
+                stats.setdefault(h, [0, 0, 0])[2] += 1
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+    if not stats:
+        console.print(f"No 429s in the last {days} days.")
+        return
+    table = Table(title=f"429s per host, last {days} days")
+    for col in ("Host", "Total 429s", "Scans with 429", "Times halted"):
+        table.add_column(col)
+    for h, (total, scans, halts) in sorted(stats.items(), key=lambda kv: (-kv[1][0], kv[0])):
+        table.add_row(escape(h), str(total), str(scans), str(halts))
+    console.print(table)
+
+
 @halted_app.command("resume")
-def halted_resume(name: str = typer.Argument(..., help="Company name exactly as `jobhunt halted list` shows it.")) -> None:
-    """Let the next scan poll this company again."""
+def halted_resume(
+    name: str = typer.Argument(None, help="Company name exactly as `jobhunt halted list` shows it."),
+    all_: bool = typer.Option(False, "--all", help="Resume every halted company."),
+) -> None:
+    """Let the next scan poll this company (or --all) again."""
     halted = _read_json(HALTED_PATH)
+    if all_:
+        _write_json(HALTED_PATH, {})
+        console.print(f"Resumed {len(halted)} compan{'y' if len(halted) == 1 else 'ies'}; the next scan polls them again.")
+        return
+    if name is None:
+        console.print("[red]Give a company NAME or --all.[/]")
+        raise typer.Exit(2)
     if halted.pop(name, None) is None:
         console.print(f"[red]{escape(name)} is not halted.[/]")
         raise typer.Exit(1)
@@ -1177,7 +1265,7 @@ def heartbeat(
         ("Deliveries sent (24h)", str(counts["sent_24h"])),
         ("Deliveries failed (24h)", str(counts["failed_24h"])),
         ("Rate limits (last scan)", rate_text),
-        ("Halted (rate limited)", ", ".join(halted)[:1024] or "none"),
+        ("Halted (rate limited)", f"{len(halted)}: {', '.join(halted)}"[:1024] if halted else "none"),
         ("LLM tie-break (today)", _llm_line(_llm_today(cfg))),
     ]
 

@@ -304,9 +304,11 @@ def test_rate_limit_warns_before_and_halts_only_the_limited_company(tmp_path, mo
             assert runner.invoke(cli.app, args).exit_code == 0
     assert len(seen[0]) > 1, "config has several SmartRecruiters API companies"
     limited = seen[0][0]
-    assert admin.call_count == 1  # one early warning, nothing when the halt happens
+    assert admin.call_count == 2  # one early warning, then one red halt ping
     embed = json.loads(admin.calls[0].request.content)["embeds"][0]
     assert host in embed["title"] and "Close to a rate limit" in embed["title"]
+    halt_embed = json.loads(admin.calls[1].request.content)["embeds"][0]
+    assert halt_embed["title"] == "🛑 Halted 1 company (HTTP 429)" and halt_embed["color"] == 0xE74C3C
     assert set(json.loads(cli.HALTED_PATH.read_text())) == {limited}
     assert limited not in seen[3] and set(seen[3]) == set(seen[0]) - {limited}
 
@@ -314,6 +316,55 @@ def test_rate_limit_warns_before_and_halts_only_the_limited_company(tmp_path, mo
     assert runner.invoke(cli.app, ["halted", "resume", limited]).exit_code == 0
     assert json.loads(cli.HALTED_PATH.read_text()) == {}
     assert runner.invoke(cli.app, ["halted", "resume", limited]).exit_code == 1
+
+
+def test_halt_ping_once_per_scan_and_suppresses_yellow_warnings(tmp_path, monkeypatch):
+    import json
+
+    import respx
+
+    report = cli.scheduler.ScanReport()
+    report.hosts = {"h1": {"429": 9}, "h2": {"429": 9}}
+    report.companies = [{"name": n, "host": h, "error": "HTTP 429"} for n, h in (("A", "h1"), ("B", "h2"))]
+    monkeypatch.setenv("ADMIN_WEBHOOK_URL", hook_url(9))
+    halted: dict = {}
+    with respx.mock() as m:
+        admin = m.post(url__regex=r".*/api/webhooks/0+9/.*").respond(204)
+        cli._rate_limit_followup(report, [], halted)
+    assert admin.call_count == 1 and set(halted) == {"A", "B"}
+    embed = json.loads(admin.calls[0].request.content)["embeds"][0]
+    assert embed["title"] == "🛑 Halted 2 companies (HTTP 429)"
+    assert {f["name"]: f["value"] for f in embed["fields"]}["Hosts"] == "h1, h2"
+
+
+def test_halts_auto_resume_after_six_hours_and_resume_all(tmp_path, monkeypatch):
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    seen: list[list[str]] = []
+
+    def fake_ingest(cfg, conn, errors, companies, report=None, **k):
+        seen.append([c.name for c in companies])
+        report.hosts, report.companies = {}, []
+        return []
+
+    monkeypatch.setattr(cli.pipeline, "ingest", fake_ingest)
+    args = ["scan", "--db", str(tmp_path / "scan.db"), "--force", "--no-jitter", "--no-notify"]
+    assert runner.invoke(cli.app, args).exit_code == 0
+    old, fresh, bad = seen[0][0], seen[0][1], seen[0][2]
+    now = datetime.now(timezone.utc)
+    cli.HALTED_PATH.write_text(json.dumps({
+        old: {"since": (now - timedelta(hours=2)).isoformat(), "host": "h"},
+        fresh: {"since": (now - timedelta(minutes=30)).isoformat(), "host": "h"},
+        bad: {"host": "h"},
+    }))
+    assert runner.invoke(cli.app, args).exit_code == 0
+    assert cli.HALT_AUTO_RESUME == timedelta(hours=1) and cli.HALT_TEXT == "1 h"
+    assert old in seen[1] and bad in seen[1] and fresh not in seen[1]
+    assert set(json.loads(cli.HALTED_PATH.read_text())) == {fresh}
+
+    assert runner.invoke(cli.app, ["halted", "resume", "--all"]).exit_code == 0
+    assert json.loads(cli.HALTED_PATH.read_text()) == {}
 
 
 def test_rate_warning_skips_one_off_429s_but_flags_repeats(tmp_path, monkeypatch):
@@ -379,3 +430,34 @@ def test_updates_send_posts_each_new_note_once_from_a_git_ref(tmp_path, monkeypa
         assert embed["title"] == cli.UPDATES_TITLE and embed["description"] == "- Faster alerts"
         assert runner.invoke(cli.app, args).exit_code == 0 and one.call_count == 1  # no resend
     assert set(json.loads(cli.UPDATES_SENT_PATH.read_text())) == {f"{today}-new.md"}
+
+
+def test_rate_history_appends_trims_and_ranks(monkeypatch):
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    def scan(hosts, failed=None):
+        r = cli.scheduler.ScanReport()
+        r.hosts = {h: {"429": n} for h, n in hosts.items()}
+        r.companies = [{"name": n, "host": h, "error": "HTTP 429"} for n, h in (failed or {}).items()]
+        monkeypatch.delenv("ADMIN_WEBHOOK_URL", raising=False)
+        cli._rate_limit_followup(r, [], {})
+
+    scan({})
+    scan({"a.example": 2, "b.example": 5}, {"X": "b.example"})
+    scan({"a.example": 1})
+    rows = [json.loads(x) for x in cli.RATE_HISTORY_PATH.read_text().splitlines()]
+    assert rows[0]["hosts"] == {} and rows[0]["halted"] == []
+    assert rows[1]["hosts"] == {"a.example": 2, "b.example": 5} and rows[1]["halted"] == ["X"]
+
+    old = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+    cli.RATE_HISTORY_PATH.write_text(json.dumps({"ts": old, "hosts": {"old.example": 99}, "halted": []}) + "\n"
+                                     + cli.RATE_HISTORY_PATH.read_text())
+    out = runner.invoke(cli.app, ["halted", "history"], env={"COLUMNS": "200"}).output
+    assert "old.example" not in out
+    assert out.index("b.example") < out.index("a.example")  # 5 > 3 total
+    assert runner.invoke(cli.app, ["halted", "history", "--days", "60"]).output.count("old.example") == 1
+
+    monkeypatch.setattr(cli, "RATE_HISTORY_MAX_LINES", 3)
+    scan({}); scan({})
+    assert len(cli.RATE_HISTORY_PATH.read_text().splitlines()) == 3
