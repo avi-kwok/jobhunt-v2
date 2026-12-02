@@ -208,9 +208,9 @@ Off by default. Web (Vercel) env only; the worker needs nothing.
 ## Update notes (what subscribers hear after a push)
 
 Every push with a user-visible change adds `updates/YYYY-MM-DD-<slug>.md`: a short plain-language
-list (max 4096 characters, Discord markdown), dated the day it is pushed. Every 10 minutes the VM cron
+list (Discord markdown; with the feedback line the cron appends, max 4096 characters), dated the day it is pushed. Every 10 minutes the VM cron
 runs `git fetch` and `jobhunt updates send --ref origin/main`, which posts each note it has not sent
-yet as a green "What's new in jobhunt" embed to active subscribers who did not untick "jobhunt
+yet as a green "What's new in jobhunt" embed (every announcement, including `jobhunt broadcast`, ends with a link to /feedback unless the text already contains "/feedback") to active subscribers who did not untick "jobhunt
 updates" on /manage. Sent names are kept in `logs/updates_sent.json`; notes dated more than 3 days
 back are never sent, so a lost log cannot resend history. Nothing is sent during quiet hours. The
 cron only reads `origin/main`; it does not deploy (still `git pull` on the VM after a push).

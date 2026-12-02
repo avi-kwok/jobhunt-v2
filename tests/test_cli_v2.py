@@ -222,7 +222,7 @@ def test_broadcast_sends_green_embed_and_disables_deleted_webhooks(tmp_path):
         r = runner.invoke(cli.app, ["broadcast", str(msg), "--yes", "--db", path])
     assert r.exit_code == 1 and "sent to 2" in r.output and "B" * 20 not in r.output.replace("\n", "")
     body = json.loads(ok.calls[0].request.content)
-    assert body["embeds"] == [{"description": "Hello **all**\n\nline two", "color": 0x2ECC71,
+    assert body["embeds"] == [{"description": "Hello **all**\n\nline two\n\n" + cli.FEEDBACK_LINE, "color": 0x2ECC71,
                                "footer": {"text": cli.BROADCAST_FOOTER}}]
     assert body["allowed_mentions"] == {"parse": []}
     conn = db.connect(path)
@@ -252,6 +252,18 @@ def test_broadcast_needs_yes_unless_targeted(tmp_path):
                                    "--db", path]).exit_code == 2
     msg.write_text("x" * 4097)
     assert runner.invoke(cli.app, ["broadcast", str(msg), "--to", "1", "--db", path]).exit_code == 2
+    msg.write_text("x" * (4096 - len(cli.FEEDBACK_LINE) - 2))  # fits only without the line
+    with respx.mock() as m:
+        m.post(url__regex=r".*/api/webhooks/.*").respond(204)
+        assert runner.invoke(cli.app, ["broadcast", str(msg), "--to", "1", "--db", path]).exit_code == 0
+    msg.write_text("x" * (4096 - len(cli.FEEDBACK_LINE) - 1))
+    assert runner.invoke(cli.app, ["broadcast", str(msg), "--to", "1", "--db", path]).exit_code == 2
+
+
+def test_announcement_body_appends_feedback_line_once():
+    assert cli._announcement_body("hi") == "hi\n\n" + cli.FEEDBACK_LINE
+    own = "tell us at https://jobhunt.avikwok.dev/feedback"
+    assert cli._announcement_body(own) == own
 
 
 def test_broadcast_skips_subscribers_opted_out_of_updates(tmp_path):
@@ -427,7 +439,7 @@ def test_updates_send_posts_each_new_note_once_from_a_git_ref(tmp_path, monkeypa
         r = runner.invoke(cli.app, args)
         assert r.exit_code == 0 and one.call_count == 1 and two.call_count == 0
         embed = json.loads(one.calls[0].request.content)["embeds"][0]
-        assert embed["title"] == cli.UPDATES_TITLE and embed["description"] == "- Faster alerts"
+        assert embed["title"] == cli.UPDATES_TITLE and embed["description"] == "- Faster alerts\n\n" + cli.FEEDBACK_LINE
         assert runner.invoke(cli.app, args).exit_code == 0 and one.call_count == 1  # no resend
     assert set(json.loads(cli.UPDATES_SENT_PATH.read_text())) == {f"{today}-new.md"}
 

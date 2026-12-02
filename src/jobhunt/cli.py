@@ -693,12 +693,19 @@ def subscriber_remove(
 
 
 BROADCAST_FOOTER = "Job alerts only? Untick jobhunt updates on your manage page."
+FEEDBACK_LINE = ("**Feedback?** Tell us what's working and what isn't (anonymous, about a minute): "
+                 "https://jobhunt.avikwok.dev/feedback")
+
+
+def _announcement_body(text: str) -> str:
+    """Embed description: the text plus the default feedback ask, unless the author wrote one."""
+    return text if "/feedback" in text else text + "\n\n" + FEEDBACK_LINE
 
 
 @app.command()
 def broadcast(
     message_file: Path = typer.Argument(..., exists=True, dir_okay=False,
-                                        help="Discord-markdown text file; becomes the embed body."),
+                                        help="Discord-markdown text file; becomes the embed body (a feedback line is appended)."),
     to: list[int] = typer.Option(None, "--to", help="Only these active subscriber ids (repeatable)."),
     color: str = typer.Option("2ECC71", "--color", help="Embed sidebar colour, hex (default green)."),
     title: str = typer.Option("", "--title", help="Embed header (max 256 characters)."),
@@ -707,14 +714,15 @@ def broadcast(
 ) -> None:
     """Post one announcement embed to active subscribers (all, or --to ids) not opted out of updates."""
     text = message_file.read_text(encoding="utf-8").strip()
-    if not text or len(text) > 4096:  # Discord embed description limit
-        console.print("[red]Message must be 1-4096 characters.[/]")
+    body = _announcement_body(text)
+    if not text or len(body) > 4096:  # Discord embed description limit
+        console.print("[red]Message plus the feedback line must be 1-4096 characters.[/]")
         raise typer.Exit(2)
     if len(title) > 256:  # Discord embed title limit
         console.print("[red]--title must be at most 256 characters.[/]")
         raise typer.Exit(2)
     try:
-        embed = {"description": text, "color": int(color.removeprefix("#").removeprefix("0x"), 16),
+        embed = {"description": body, "color": int(color.removeprefix("#").removeprefix("0x"), 16),
                  "footer": {"text": BROADCAST_FOOTER}}
         if title.strip():
             embed["title"] = title.strip()
@@ -796,10 +804,11 @@ def updates_send(
     try:
         subs = [s for s in v2db.list_active_subscribers(conn) if not s.updates_opt_out]
         for name, text in todo.items():
-            if not 1 <= len(text) <= 4096:
-                console.print(f"[red]{name}: must be 1-4096 characters, not sent.[/]")
+            body = _announcement_body(text)
+            if not text or len(body) > 4096:
+                console.print(f"[red]{name}: note plus the feedback line must be 1-4096 characters, not sent.[/]")
                 continue
-            embed = {"title": UPDATES_TITLE, "description": text, "color": 0x2ECC71,
+            embed = {"title": UPDATES_TITLE, "description": body, "color": 0x2ECC71,
                      "footer": {"text": BROADCAST_FOOTER}}
             sent, failed = _send_to_subscribers(conn, subs, embed)
             done[name] = datetime.now(timezone.utc).isoformat()  # never resend, even on partial failure
