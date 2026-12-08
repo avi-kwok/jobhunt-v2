@@ -61,6 +61,12 @@ RATE_HISTORY_MAX_LINES = 2000  # ~6 weeks at 48 scans/day
 RATE_LAST_429_PATH = LOGS_DIR / "rate_last_429.json"  # hosts that answered 429 in the previous scan
 RATE_WARN_MIN_429 = 3  # one or two 429s a retry fixed are noise, unless they repeat next scan
 RATE_WARN_COOLDOWN = timedelta(hours=24)
+# A board that answers 0 jobs with no error (e.g. it moved to another ATS) is tracked here:
+# {company: {"since", "scans", "warned"}}. One admin ping after EMPTY_BOARD_SCANS empty scans in a row.
+EMPTY_BOARDS_PATH = LOGS_DIR / "empty_boards.json"
+EMPTY_BOARD_SCANS = 3
+EMPTY_BOARD_MIN_POSTINGS = 5  # postings seen within the lookback, so tiny boards never ping
+EMPTY_BOARD_LOOKBACK = timedelta(days=3)
 
 
 def _write_last_run_marker(
@@ -330,6 +336,7 @@ def scan(
             cfg, conn, errors, resolved, report=report, deadline_seconds=deadline or None
         )
         _rate_limit_followup(report, resolved, halted)
+        _empty_board_followup(report, conn)
         v2db.set_meta(conn, "last_scan_at", v2db.utcnow_iso())  # home page "Last checked"
         tiebreak = _make_tiebreak(cfg)
         classified = pipeline.classify_new(cfg, conn, new_jobs, tiebreak)
@@ -1152,6 +1159,50 @@ def _rate_limit_followup(report: scheduler.ScanReport, companies: list, halted: 
             warned[host], sent = now.isoformat(), True
     if sent:
         _write_json(RATE_WARN_PATH, warned)
+
+
+def _empty_board_followup(report: scheduler.ScanReport, conn) -> None:
+    """Track companies whose board answers 0 jobs without an error; ping the admin once after
+    EMPTY_BOARD_SCANS empty scans in a row. Errored or unscanned companies keep their entry."""
+    state = _read_json(EMPTY_BOARDS_PATH)
+    old = json.dumps(state, sort_keys=True)
+    now = datetime.now(timezone.utc)
+    recent = None
+    due: list[tuple[str, str, int]] = []
+    for c in report.companies:
+        name = c["name"]
+        if c.get("error"):
+            continue
+        if c.get("jobs"):
+            state.pop(name, None)
+            continue
+        if recent is None:
+            try:
+                recent = v2db.recent_posting_counts(conn, v2db.to_iso(now - EMPTY_BOARD_LOOKBACK))
+            except Exception as exc:  # noqa: BLE001 - a warning must never break the scan
+                console.print(f"[yellow]Empty-board check skipped:[/] {escape(security.redact(str(exc)))}")
+                return
+        n = recent.get(name, 0)
+        if name not in state and n < EMPTY_BOARD_MIN_POSTINGS:
+            continue
+        entry = state[name] = state[name] if isinstance(state.get(name), dict) else {}
+        entry["since"] = entry.get("since") or now.isoformat()
+        entry["scans"] = int(entry.get("scans") or 0) + 1
+        entry["warned"] = bool(entry.get("warned"))
+        if entry["scans"] >= EMPTY_BOARD_SCANS and not entry["warned"]:
+            due.append((name, c.get("host") or "?", n))
+    if due:
+        k = len(due)
+        if _admin_status(f"⚠️ Board went empty: {k} compan{'y' if k == 1 else 'ies'}", [
+            ("Companies", "\n".join(f"{n} ({h}): {cnt} postings seen in the last "
+                                    f"{EMPTY_BOARD_LOOKBACK.days} days" for n, h, cnt in due)[:1024]),
+            ("What to check", "The board may have moved to another ATS. Re-resolve it or move it to "
+                              "the can't-track list."),
+        ], 0xF1C40F):
+            for name, _, _ in due:
+                state[name]["warned"] = True
+    if json.dumps(state, sort_keys=True) != old:
+        _write_json(EMPTY_BOARDS_PATH, state)
 
 
 halted_app = typer.Typer(help=f"Companies halted after a rate limit; they auto-resume after {HALT_TEXT} (admin).", no_args_is_help=True)

@@ -730,6 +730,14 @@ def rejudge_rows(conn: Conn, since: str) -> list:
     return [r for r in rows if LLM_TAG not in json.loads(r["categories"])]
 
 
+def recent_posting_counts(conn: Conn, since: str) -> dict[str, int]:
+    """{company: postings seen on the board at/after `since` (an ISO time)}."""
+    rows = conn.execute(
+        "SELECT company, COUNT(*) FROM postings WHERE last_seen_at >= ? GROUP BY company", (since,)
+    ).fetchall()
+    return {r[0]: r[1] for r in rows}
+
+
 def _stale_cutoff(now: datetime | None = None) -> str:
     return to_iso((now or datetime.now(timezone.utc)) - PENDING_RETRY_AFTER)
 

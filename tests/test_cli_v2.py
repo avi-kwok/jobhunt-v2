@@ -1,5 +1,7 @@
 """CLI: db init, keygen, subscriber admin, scan without LLM (offline)."""
 
+import json
+
 from conftest import hook_url
 from typer.testing import CliRunner
 
@@ -473,3 +475,92 @@ def test_rate_history_appends_trims_and_ranks(monkeypatch):
     monkeypatch.setattr(cli, "RATE_HISTORY_MAX_LINES", 3)
     scan({}); scan({})
     assert len(cli.RATE_HISTORY_PATH.read_text().splitlines()) == 3
+
+
+def _empty_scan(conn, *, jobs=0, error=None, name="ServiceNow"):
+    report = cli.scheduler.ScanReport()
+    report.companies = [{"name": name, "host": "x.example.com", "seconds": 1.0, "jobs": jobs, "error": error}]
+    cli._empty_board_followup(report, conn)
+
+
+def _seed_recent(conn, n, company="ServiceNow"):
+    from jobhunt.models import Job
+
+    for i in range(n):
+        j = Job(source="x", company=company, external_id=str(i), title="Intern", url=f"https://e/{i}")
+        db.insert_posting(conn, j)
+
+
+def test_empty_board_pings_once_on_third_empty_scan(tmp_path, monkeypatch):
+    import json
+
+    import respx
+
+    monkeypatch.setenv("ADMIN_WEBHOOK_URL", hook_url(9))
+    conn = db.connect(str(tmp_path / "e.db"))
+    _seed_recent(conn, 5)
+    with respx.mock() as m:
+        admin = m.post(url__regex=r".*/api/webhooks/0+9/.*").respond(204)
+        counts = []
+        for _ in range(4):
+            _empty_scan(conn)
+            counts.append(admin.call_count)
+        assert counts == [0, 0, 1, 1]
+        embed = json.loads(admin.calls[0].request.content)["embeds"][0]
+        assert embed["title"] == "⚠️ Board went empty: 1 company"
+        assert "ServiceNow (x.example.com): 5 postings" in embed["fields"][0]["value"]
+        assert json.loads(cli.EMPTY_BOARDS_PATH.read_text())["ServiceNow"]["warned"] is True
+        _empty_scan(conn, jobs=12)  # recovery clears the state
+        assert json.loads(cli.EMPTY_BOARDS_PATH.read_text()) == {}
+
+
+def test_empty_board_needs_recent_postings(tmp_path, monkeypatch):
+    import respx
+
+    monkeypatch.setenv("ADMIN_WEBHOOK_URL", hook_url(9))
+    conn = db.connect(str(tmp_path / "e.db"))
+    _seed_recent(conn, 4)
+    with respx.mock(assert_all_called=False) as m:
+        admin = m.post(url__regex=r".*/api/webhooks/0+9/.*").respond(204)
+        for _ in range(5):
+            _empty_scan(conn)
+    assert admin.call_count == 0 and not cli.EMPTY_BOARDS_PATH.exists()
+
+
+def test_empty_board_error_scan_neither_resets_nor_advances(tmp_path, monkeypatch):
+    import json
+
+    import respx
+
+    monkeypatch.setenv("ADMIN_WEBHOOK_URL", hook_url(9))
+    conn = db.connect(str(tmp_path / "e.db"))
+    _seed_recent(conn, 5)
+    with respx.mock() as m:
+        admin = m.post(url__regex=r".*/api/webhooks/0+9/.*").respond(204)
+        _empty_scan(conn)
+        _empty_scan(conn)
+        _empty_scan(conn, error="HTTP 500")
+        assert admin.call_count == 0
+        assert json.loads(cli.EMPTY_BOARDS_PATH.read_text())["ServiceNow"]["scans"] == 2
+        cli._empty_board_followup(cli.scheduler.ScanReport(), conn)  # company absent: entry kept
+        assert json.loads(cli.EMPTY_BOARDS_PATH.read_text())["ServiceNow"]["scans"] == 2
+        _empty_scan(conn)
+        assert admin.call_count == 1
+
+
+def test_empty_board_failed_ping_retries_next_scan(tmp_path, monkeypatch):
+    import json
+
+    import respx
+
+    monkeypatch.setenv("ADMIN_WEBHOOK_URL", hook_url(9))
+    conn = db.connect(str(tmp_path / "e.db"))
+    _seed_recent(conn, 5)
+    with respx.mock() as m:
+        admin = m.post(url__regex=r".*/api/webhooks/0+9/.*").respond(500)
+        for _ in range(3):
+            _empty_scan(conn)
+        assert json.loads(cli.EMPTY_BOARDS_PATH.read_text())["ServiceNow"]["warned"] is False
+        admin.respond(204)
+        _empty_scan(conn)
+        assert json.loads(cli.EMPTY_BOARDS_PATH.read_text())["ServiceNow"]["warned"] is True
