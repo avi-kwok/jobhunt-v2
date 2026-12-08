@@ -220,3 +220,73 @@ def test_heartbeat_halted_field_has_count_first(monkeypatch, tmp_path):
     (tmp_path / "second").mkdir()
     out = _run_heartbeat_no_notify(monkeypatch, tmp_path / "second", cron_age_min=10).output
     assert "2: Acme, Zed" in out
+
+
+# ---- coverage, manual pauses, LLM 24 h, last new posting -------------------
+
+def _hist(minutes_ago, *, scanned=1, configured=1, llm=None):
+    return {"ts": (datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)).isoformat(),
+            "companies_scanned": scanned, "ats": {"greenhouse": {"configured": configured, "scanned": scanned}},
+            "llm": llm or {"calls": 0, "decided": 0, "fell_back": 0, "capped": 0, "last_error": None}}
+
+
+def _write_hist(lines):
+    cli.SCAN_HISTORY_PATH.write_text("".join(json.dumps(e) + "\n" for e in lines))
+
+
+def test_heartbeat_new_fields_and_healthy_when_covered(monkeypatch, tmp_path):
+    _write_hist([_hist(10, scanned=9, configured=10,
+                       llm={"calls": 4, "decided": 3, "fell_back": 1, "capped": 0, "last_error": "X 400"})])
+    out = _run_heartbeat_no_notify(monkeypatch, tmp_path, cron_age_min=10).output
+    assert "Coverage" in out and "9 of 10" in out
+    assert "LLM review (24 h)" in out and "3 decided / 1 fell back" in out and "X 400" in out
+    assert "Last new posting" in out and "greenhouse never" in out
+    assert "degraded" not in out and "healthy" in out
+
+
+def test_heartbeat_not_plainly_healthy_below_90_percent_coverage(monkeypatch, tmp_path):
+    _write_hist([_hist(10, scanned=89, configured=100)])
+    out = _run_heartbeat_no_notify(monkeypatch, tmp_path, cron_age_min=10).output
+    assert "89 of 100" in out and "degraded: coverage 89 of 100" in out and "healthy" not in out
+
+
+def test_heartbeat_not_plainly_healthy_when_llm_alert_holds(monkeypatch, tmp_path):
+    bad = {"calls": 2, "decided": 0, "fell_back": 2, "capped": 0, "last_error": "BadRequestError 400"}
+    _write_hist([_hist(60 - i, llm=bad) for i in range(6)])
+    out = _run_heartbeat_no_notify(monkeypatch, tmp_path, cron_age_min=10).output
+    assert "degraded: LLM review failing (BadRequestError 400)" in out and "healthy" not in out
+
+
+def test_heartbeat_stale_cron_stays_red_with_low_coverage(monkeypatch, tmp_path):
+    _write_hist([_hist(10, scanned=1, configured=10)])
+    out = _run_heartbeat_no_notify(monkeypatch, tmp_path, cron_age_min=200).output
+    assert "no cron activity" in out and "degraded" not in out
+
+
+def test_heartbeat_separates_manual_pauses_from_rate_limit_halts(monkeypatch, tmp_path):
+    now = datetime.now(timezone.utc)
+    cli.HALTED_PATH.write_text(json.dumps({
+        "Rl": {"since": now.isoformat()},
+        "M1": {"since": (now - timedelta(days=5)).isoformat(), "manual": True},
+        "M2": {"since": (now - timedelta(days=2)).isoformat(), "manual": True},
+    }))
+    out = _run_heartbeat_no_notify(monkeypatch, tmp_path, cron_age_min=10).output
+    assert "1: Rl" in out and "2, oldest 5 d" in out
+    cli.HALTED_PATH.write_text(json.dumps({"M": {"since": "2999-01-01T00:00:00+00:00", "manual": True}}))
+    (tmp_path / "second").mkdir()
+    out = _run_heartbeat_no_notify(monkeypatch, tmp_path / "second", cron_age_min=10).output
+    assert "1, open-ended" in out and "oldest" not in out.split("Paused (manual)")[1].split("\n")[0]
+
+
+def test_heartbeat_last_new_posting_hours_for_top_atses(tmp_path):
+    db = str(tmp_path / "lp.db")
+    conn = v2db.connect(db)
+    now = datetime.now(timezone.utc)
+    v2db.insert_new_postings(conn, [Job(source="lever", company="L", external_id="1", title="t", url="u")],
+                             seen_at=v2db.to_iso(now - timedelta(hours=5, minutes=10)))
+    conn.close()
+    cfg = SimpleNamespace(companies=[SimpleNamespace(ats="lever")] * 3 + [SimpleNamespace(ats="ashby")] * 2
+                          + [SimpleNamespace(ats="x1"), SimpleNamespace(ats="x2"), SimpleNamespace(ats="x3"),
+                             SimpleNamespace(ats="simplify")] * 1)
+    assert cli._last_new_postings(db, cfg, now) == "lever 5 h · ashby never · x1 never · x2 never"
+    assert cli._last_new_postings(str(tmp_path / "missing" / "no.db"), cfg, now) == "n/a"

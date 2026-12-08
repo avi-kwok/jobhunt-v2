@@ -119,6 +119,7 @@ def ingest(
         report.companies.append({
             "name": out.company.name, "host": out.host, "seconds": round(out.seconds, 2),
             "jobs": len(jobs), "error": out.error_class,
+            "ats": out.company.ats,
         })
         if not jobs:
             continue
@@ -144,6 +145,7 @@ def ingest(
         fresh_by_idx[out.idx] = fresh
     report.ingest_seconds = time.monotonic() - t0
     report.hosts = stats.snapshot()
+    report.failures = stats.failures()
     for h in report.breaker_hosts:
         skipped = report.hosts.get(h, {}).get("skipped_by_breaker", 0)
         errors.append(

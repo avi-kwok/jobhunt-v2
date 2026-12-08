@@ -32,7 +32,7 @@ JOBHUNT_TEST_DATABASE_URL=postgresql://localhost:54329/jobhunt_test .venv/bin/py
 .venv/bin/jobhunt keygen                           # JOBHUNT_SECRET_KEY
 .venv/bin/jobhunt scan --seed --no-jitter          # SQLite jobhunt_v2.db, no alerts
 .venv/bin/uvicorn app:app --reload                 # website
-.venv/bin/jobhunt doctor                           # env, DB, schema, key checks
+.venv/bin/jobhunt doctor                           # env, DB, schema, key, live LLM call (--no-live skips it)
 ```
 
 Copy `.env.example` to `.env` first. Tests never contact Discord or job boards.

@@ -423,3 +423,19 @@ def test_known_workday_site_matches_across_domains(cfg, conn):
     alt.url = "https://wd5.myworkdaysite.com/recruiting/acme/careers/job/Toronto/X_R2"
     FakeAdapter.JOBS = [alt]
     assert _ingest_ids(cfg, conn, T0) == ["R2"]
+
+
+def test_ingest_report_carries_company_ats_and_first_failures(cfg, conn):
+    from jobhunt import scheduler
+
+    FakeAdapter.JOBS = [_job(1)]
+
+    def fetch(company, errors):
+        base_stats = pipeline.base.STATS
+        base_stats.record_response("api.example", 429, {"cf-mitigated": "challenge"})
+        return FakeAdapter.JOBS
+
+    report = scheduler.ScanReport()
+    pipeline.ingest(cfg, conn, [], cfg.companies, now=T0, report=report, fetch=fetch)
+    assert report.companies[0]["ats"] == "fake"
+    assert report.failures["api.example"]["cf_mitigated"] == "challenge"

@@ -389,3 +389,43 @@ def test_every_multi_host_ats_has_a_concurrency_cap():
     uncapped = {a for a, h in hosts.items() if len(h) > 1 and a not in scheduler.ATS_CONCURRENCY}
     assert not uncapped, f"add to scheduler.ATS_CONCURRENCY: {sorted(uncapped)}"
     assert set(scheduler._TENANT_DOMAINS) <= set(scheduler.ATS_CONCURRENCY)
+
+
+# ---- first-failure evidence -----------------------------------------------
+
+def test_first_failure_sample_kept_once_per_host_and_reset_per_scan():
+    stats = base.begin_scan()
+    stats.record_response("w.example", 200, {"server": "x"})
+    stats.record_response("w.example", 429, {"cf-mitigated": "challenge", "retry-after": "30",
+                                             "server": "cloudflare", "content-type": "text/html"})
+    stats.record_response("w.example", 403, {"server": "other"})
+    stats.record_response("v.example", 503)
+    stats.record_response("v.example", 404)
+    assert stats.failures() == {
+        "v.example": {"status": 503, "cf_mitigated": None, "retry_after": None, "server": None,
+                      "content_type": None},
+        "w.example": {"status": 429, "cf_mitigated": "challenge", "retry_after": "30",
+                      "server": "cloudflare", "content_type": "text/html"},
+    }
+    assert all(isinstance(v, int) for h in stats.snapshot().values() for v in h.values())
+    assert base.begin_scan().failures() == {}
+
+
+def test_request_with_retry_records_challenge_headers_not_body(monkeypatch):
+    monkeypatch.setattr(base.time, "sleep", lambda s: None)
+    base.begin_scan()
+    url = "https://x.myworkdayjobs.com/wday/cxs/x/y/jobs"
+    with respx.mock:
+        respx.get(url).mock(return_value=httpx.Response(
+            429, headers={"cf-mitigated": "challenge", "Content-Type": "text/html"}, text="<html>SECRET</html>"))
+        with httpx.Client() as c:
+            try:
+                base.request_with_retry(c, "GET", url, retries=2)
+            except httpx.HTTPStatusError:
+                pass
+    f = base.STATS.failures()["x.myworkdayjobs.com"]
+    assert f["status"] == 429 and f["cf_mitigated"] == "challenge" and f["content_type"] == "text/html"
+    assert "SECRET" not in json.dumps(f) and url not in json.dumps(f)
+    rep = scheduler.ScanReport()
+    rep.failures = base.STATS.failures()
+    assert rep.to_dict()["failures"] == rep.failures

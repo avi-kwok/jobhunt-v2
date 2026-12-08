@@ -60,6 +60,7 @@ class HostStats:
         self._lock = threading.Lock()
         self._hosts: dict[str, dict[str, int]] = {}
         self._consec: dict[str, int] = {}
+        self._first_fail: dict[str, dict] = {}
 
     def _h(self, host: str) -> dict[str, int]:
         return self._hosts.setdefault(host, dict.fromkeys(self.FIELDS, 0))
@@ -68,10 +69,18 @@ class HostStats:
         with self._lock:
             self._h(host)[field] += n
 
-    def record_response(self, host: str, status: int) -> None:
+    def record_response(self, host: str, status: int, headers=None) -> None:
         with self._lock:
             h = self._h(host)
             h["requests"] += 1
+            if (status in (429, 403) or status >= 500) and host not in self._first_fail:
+                # evidence to tell a Cloudflare challenge from a plain rate limit; never body or URL
+                get = headers.get if headers is not None else (lambda k: None)
+                self._first_fail[host] = {
+                    "status": status, "cf_mitigated": get("cf-mitigated"),
+                    "retry_after": get("retry-after"), "server": get("server"),
+                    "content_type": get("content-type"),
+                }
             if status in (429, 403):
                 h[str(status)] += 1
                 self._consec[host] = self._consec.get(host, 0) + 1
@@ -95,6 +104,11 @@ class HostStats:
     def snapshot(self) -> dict[str, dict[str, int]]:
         with self._lock:
             return {h: dict(v) for h, v in sorted(self._hosts.items())}
+
+    def failures(self) -> dict[str, dict]:
+        """Per host, the first failed response (429, 403 or 5xx) of this scan."""
+        with self._lock:
+            return {h: dict(v) for h, v in sorted(self._first_fail.items())}
 
 
 STATS = HostStats()
@@ -155,7 +169,7 @@ def request_with_retry(
             time.sleep(backoff * (2**attempt) + random.uniform(0, 0.5))
             continue
 
-        STATS.record_response(host, resp.status_code)
+        STATS.record_response(host, resp.status_code, resp.headers)
         # retry on transient server / rate-limit statuses
         if resp.status_code in (429, 500, 502, 503, 504):
             last_exc = httpx.HTTPStatusError(

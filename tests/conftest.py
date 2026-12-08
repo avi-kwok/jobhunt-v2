@@ -33,6 +33,8 @@ def _env(monkeypatch, secret_key, tmp_path):
     monkeypatch.setattr(cli, "RATE_HISTORY_PATH", tmp_path / "rate_history.jsonl")
     monkeypatch.setattr(cli, "RATE_LAST_429_PATH", tmp_path / "rate_last_429.json")
     monkeypatch.setattr(cli, "EMPTY_BOARDS_PATH", tmp_path / "empty_boards.json")
+    monkeypatch.setattr(cli, "SCAN_HISTORY_PATH", tmp_path / "scan_history.jsonl")
+    monkeypatch.setattr(cli, "HEALTH_WARN_PATH", tmp_path / "health_warnings.json")
 
 
 @pytest.fixture(

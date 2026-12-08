@@ -244,7 +244,9 @@ scan polls the company again and prints the names), or sooner with `jobhunt halt
   "Hosts" table (requests, 429, 403, 5xx, retries, Retry-After honored, breaker skips), plus the slowest companies.
 - **Heartbeat**: field "Rate limits (last scan)" = total 429/403 and tripped hosts, "Halted (rate limited)" =
   `none` or `N: names` of halted companies; the heartbeat turns yellow (🟡) when any host tripped or
-  any company is halted. Red still means the scheduler is silent.
+  any company is halted. Red still means the scheduler is silent. "Coverage", "Paused (manual)",
+  "LLM review (24 h)" and "Last new posting" come from `logs/scan_history.jsonl` and the DB; coverage
+  under 90% or a failing LLM review replaces "healthy" with "degraded: ...".
 - **`logs/worker.log`**: a `RATE LIMIT: circuit breaker tripped for host ...` line and, if the scan hit
   `scan_deadline_seconds`, a `SCAN DEADLINE ... deferred` line. Raw numbers: `logs/last_run.json`.
 

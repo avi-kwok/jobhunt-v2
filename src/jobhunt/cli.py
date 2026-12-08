@@ -19,11 +19,11 @@ from rich.table import Table
 
 from . import adapters  # noqa: F401 - registers adapters
 from . import db as v2db
-from . import crypto, llm_tiebreak, pipeline, scheduler, security, webhooks
+from . import crypto, health, llm_tiebreak, pipeline, scheduler, security, webhooks
 from .budget import BudgetExceeded, BudgetGuard  # tailor + `budget` command only
 from .classify import Classification, classify
 from .config import load_config
-from .models import LLMTiebreakConfig
+from .models import Job, LLMTiebreakConfig
 from .notifier import DiscordHTTPError, DiscordNotifier
 from .watchdog import start_watchdog
 
@@ -67,6 +67,10 @@ EMPTY_BOARDS_PATH = LOGS_DIR / "empty_boards.json"
 EMPTY_BOARD_SCANS = 3
 EMPTY_BOARD_MIN_POSTINGS = 5  # postings seen within the lookback, so tiny boards never ping
 EMPTY_BOARD_LOOKBACK = timedelta(days=3)
+# One line per completed scan (see health.py), and the last ping per health alert id.
+SCAN_HISTORY_PATH = LOGS_DIR / "scan_history.jsonl"
+HEALTH_WARN_PATH = LOGS_DIR / "health_warnings.json"
+HEALTH_WARN_COOLDOWN = timedelta(hours=24)  # per alert id
 
 
 def _write_last_run_marker(
@@ -266,6 +270,8 @@ def scan(
         )
         return
 
+    if not seed:
+        console.print(f"scan start {datetime.now(timezone.utc).isoformat(timespec='seconds')}")
     companies = _order_companies(cfg.companies, cfg.politeness)
     if max_priority is not None:
         companies = [c for c in companies if c.priority <= max_priority]
@@ -425,11 +431,60 @@ def scan(
             )
         except Exception:  # noqa: BLE001 - liveness marker is best-effort only
             pass
+        try:
+            _scan_history_followup(report, cfg, tiebreak, len(new_jobs), len(eligible), totals)
+        except Exception as exc:  # noqa: BLE001 - history and health pings never break a scan
+            console.print(f"[yellow]Scan history skipped:[/] {escape(security.redact(str(exc)))}")
 
     if errors:
         console.print(f"\n[yellow]{len(errors)} company error(s):[/]")
         for e in errors:
             console.print(f"  [red]•[/] {escape(security.redact(e))}", markup=True)
+
+
+def _scan_history_followup(report, cfg, tiebreak, new_postings: int, eligible: int, totals: dict) -> None:
+    """Append this scan to logs/scan_history.jsonl, print the busiest hosts, run the health alerts."""
+    now = datetime.now(timezone.utc)
+    configured: dict[str, int] = {}
+    for c in cfg.companies:
+        if c.ats and c.ats != "simplify":
+            configured[c.ats] = configured.get(c.ats, 0) + 1
+    llm = {"calls": 0, "decided": 0, "fell_back": 0, "capped": 0, "last_error": None}
+    if tiebreak is not None:
+        llm = {"calls": tiebreak.calls, "decided": tiebreak.decided, "fell_back": tiebreak.fallbacks,
+               "capped": tiebreak.capped, "last_error": tiebreak.last_error}
+    entry = health.build_entry(
+        report, configured=configured, halted=len(_read_json(HALTED_PATH)), llm=llm,
+        new_postings=new_postings, eligible=eligible, alerts_sent=totals["sent"],
+        alerts_failed=totals["failed"], now=now,
+    )
+    try:
+        health.append_history(SCAN_HISTORY_PATH, entry, now)
+    except OSError as exc:  # best-effort, like the other state files
+        console.print(f"[yellow]Could not save {SCAN_HISTORY_PATH}:[/] {escape(str(exc))}")
+    top = ", ".join(f"{h['host']} {h['requests']} req / {h['jobs']} jobs" for h in entry["top_hosts"][:3])
+    if top:
+        console.print(f"[dim]top hosts: {escape(top)}[/]")
+    _health_followup()
+
+
+def _health_followup() -> None:
+    """One yellow admin ping per health alert (health.alerts), each with its own
+    HEALTH_WARN_COOLDOWN; the cooldown starts only once the ping was posted."""
+    now = datetime.now(timezone.utc)
+    warned = _read_json(HEALTH_WARN_PATH)
+    sent = False
+    for key, title, detail in health.alerts(health.read_history(SCAN_HISTORY_PATH), now):
+        try:
+            recent = now - datetime.fromisoformat(str(warned.get(key, ""))) < HEALTH_WARN_COOLDOWN
+        except ValueError:
+            recent = False
+        if recent:
+            continue
+        if _admin_status(f"⚠️ {title}", [("Details", detail[:1024])], 0xF1C40F):
+            warned[key], sent = now.isoformat(), True
+    if sent:
+        _write_json(HEALTH_WARN_PATH, warned)
 
 
 def _make_tiebreak(cfg) -> llm_tiebreak.TieBreaker | None:
@@ -599,8 +654,10 @@ def keygen() -> None:
 REQUIRED_ENV = ("DATABASE_URL", "JOBHUNT_SECRET_KEY", "ADMIN_WEBHOOK_URL")
 
 
-def run_doctor() -> list[tuple[str, bool, str]]:
-    """Worker health checks as (name, ok, detail). Details never contain secret values."""
+def run_doctor(live: bool = False) -> list[tuple[str, bool | str, str]]:
+    """Worker health checks as (name, ok, detail); ok "warn" shows WARN and does not fail.
+    Details never contain secret values.
+    `live` makes one real LLM call (when the review is enabled and a key is set)."""
     checks: list[tuple[str, bool, str]] = []
     for name in REQUIRED_ENV:
         ok = bool(os.environ.get(name, "").strip())
@@ -660,8 +717,11 @@ def run_doctor() -> list[tuple[str, bool, str]]:
     except Exception as exc:  # noqa: BLE001
         checks.append(("company endpoints", False, f"config not loadable: {type(exc).__name__}"))
 
-    # Informational (always PASS): the tie-breaker is optional and inert without a key.
-    checks.append(("LLM tie-break", True, llm_tiebreak.status(lt)))
+    # Informational (PASS) unless enabled with a key and `live`: then one real call must work.
+    row = ("LLM tie-break", True, llm_tiebreak.status(lt))
+    if live and llm_tiebreak.status(lt).startswith("enabled"):
+        row = _llm_live_check(lt)
+    checks.append(row)
 
     try:
         probe = "doctor-probe"
@@ -672,10 +732,31 @@ def run_doctor() -> list[tuple[str, bool, str]]:
     return checks
 
 
+def _llm_live_check(lt: LLMTiebreakConfig) -> tuple[str, bool, str]:
+    """One real review call on a fixed harmless posting; the detail is the class + HTTP status only."""
+    name = "LLM tie-break"
+    probe = Job(source="doctor", company="Example", external_id="probe", url="https://example.com",
+                title="Software Engineering Intern", location="Toronto, ON")
+    tb = None
+    try:
+        tb = llm_tiebreak.from_config(lt)
+        resp = tb.client.messages.create(
+            **llm_tiebreak.request_kwargs(lt.model, llm_tiebreak.SYSTEM_PROMPT, probe))
+    except Exception as exc:  # noqa: BLE001 - never print the message: it can echo request details
+        code = getattr(exc, "status_code", None)
+        if tb is not None:
+            tb.record_usage(None)
+        return name, False, f"{type(exc).__name__} {code}" if code else type(exc).__name__
+    tb.record_usage(resp)
+    return name, True, "live call ok"
+
+
 @app.command()
-def doctor() -> None:
+def doctor(
+    no_live: bool = typer.Option(False, "--no-live", help="Skip the live LLM call."),
+) -> None:
     """Check env vars, database, schema version, company endpoints and secret key. Exit 1 on any failure."""
-    checks = run_doctor()
+    checks = run_doctor(live=not no_live)
     table = Table(title="jobhunt doctor")
     for col in ("Check", "Status", "Detail"):
         table.add_column(col)
@@ -1295,6 +1376,12 @@ def _mtime(path: Path) -> datetime | None:
         return None
 
 
+def _coverage(hist: list[dict], halted: dict, now: datetime) -> tuple[int, int] | None:
+    """health.coverage, minus the companies paused by hand (a deliberate pause is not degradation)."""
+    cov = health.coverage(hist)
+    return (cov[0], max(0, cov[1] - health.manual_pauses(halted, now)[0])) if cov else None
+
+
 def _heartbeat_db_counts(db_path: str | None) -> dict:
     """Watchlist-independent v2 DB stats (active subscribers, 24h postings/sent/failed)."""
     conn = v2db.connect(db_path)
@@ -1343,6 +1430,29 @@ def dashboard(
         server.server_close()
 
 
+def _last_new_postings(db_path: str | None, cfg, now: datetime) -> str:
+    """Hours since the newest posting first seen, for the 4 ATSes with the most companies."""
+    n: dict[str, int] = {}
+    for c in cfg.companies:
+        if c.ats and c.ats != "simplify":
+            n[c.ats] = n.get(c.ats, 0) + 1
+    parts = []
+    try:
+        conn = v2db.connect(db_path)
+        try:
+            for ats in sorted(n, key=lambda a: -n[a])[:4]:
+                last = conn.execute(
+                    "SELECT MAX(first_seen_at) FROM postings WHERE source = ?", (ats,)
+                ).fetchone()[0]
+                parts.append(f"{ats} {int((now - datetime.fromisoformat(last)).total_seconds() // 3600)} h"
+                             if last else f"{ats} never")
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 - informational field only
+        return "n/a"
+    return " · ".join(parts) or "n/a"
+
+
 @app.command()
 def heartbeat(
     no_notify: bool = typer.Option(
@@ -1388,13 +1498,25 @@ def heartbeat(
         rate_text = "n/a"
     if tripped:
         status_text += f" (rate limit breaker tripped: {', '.join(tripped)})"
-    halted = sorted(_read_json(HALTED_PATH))
+    halted_all = _read_json(HALTED_PATH)
+    halted = sorted(n for n, i in halted_all.items() if not (isinstance(i, dict) and "manual" in i))
+    n_manual, manual_age = health.manual_pauses(halted_all, now)
+    hist = health.read_history(SCAN_HISTORY_PATH)
+    cov = _coverage(hist, halted_all, now)
+    reasons = []
+    if cov and cov[1] and cov[0] < health.COVERAGE_MIN * cov[1]:
+        reasons.append(f"coverage {cov[0]} of {cov[1]} companies")
+    if (llm_err := health.llm_failing(hist)) is not None:
+        reasons.append(f"LLM review failing ({llm_err})")
+    if reasons and healthy:
+        status_text = status_text.replace("healthy", "degraded: " + "; ".join(reasons), 1)
 
     fields = [
         ("Status", status_text),
         ("Last cron fire", _relative_time(cron_mtime, now)),
         ("Last completed scan", _relative_time(last_scan_ts, now)),
         ("Watchlist", str(watchlist)),
+        ("Coverage", f"{cov[0]} of {cov[1]}" if cov else "n/a"),
         ("Active subscribers", str(counts["active_subscribers"])),
         ("Signups / activations (24h)", f"{counts['signups_24h']} / {counts['activations_24h']}"),
         ("Pending / disabled", f"{counts['pending_subscribers']} / {counts['disabled_subscribers']}"),
@@ -1403,11 +1525,16 @@ def heartbeat(
         ("Deliveries failed (24h)", str(counts["failed_24h"])),
         ("Rate limits (last scan)", rate_text),
         ("Halted (rate limited)", f"{len(halted)}: {', '.join(halted)}"[:1024] if halted else "none"),
+        ("Paused (manual)", f"{n_manual}, {manual_age if manual_age == 'open-ended' else 'oldest ' + manual_age}" if n_manual else "none"),
+        ("LLM review (24 h)", health.llm_24h(hist, now)),
+        ("Last new posting", _last_new_postings(db_path, cfg, now)),
         ("LLM tie-break (today)", _llm_line(_llm_today(cfg))),
     ]
 
     if healthy and (tripped or halted):
         title, color = "🟡 jobhunt heartbeat — rate limited", 0xF1C40F
+    elif healthy and reasons:
+        title, color = "🟡 jobhunt heartbeat — degraded", 0xF1C40F
     elif healthy:
         title, color = "🟢 jobhunt heartbeat", 0x2ECC71
     else:

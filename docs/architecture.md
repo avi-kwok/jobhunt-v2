@@ -62,7 +62,13 @@ resets `fail_count` and sets `last_ok_at`.
 
 `jobhunt heartbeat` posts to `ADMIN_WEBHOOK_URL` only: active subscribers, postings in 24h,
 deliveries sent and failed in 24h, plus cron liveness (mtime of `logs/worker.log`, which cron
-appends to on every fire; stale after 90 min).
+appends to on every fire; stale after 90 min), coverage (companies scanned of configured),
+manual pauses, the LLM review's 24 h outcome and the age of the newest posting per large ATS. It
+is not plainly healthy when coverage is under 90% or the LLM review has failed six scans running.
+Each scan appends one line to `logs/scan_history.jsonl` (90 days kept; per-ATS counts, top hosts,
+first failed response per host); `health.py` computes the yellow admin alerts from it
+(LLM failing, ATS dark, request volume, bot challenge), each at most once per 24 h
+(`logs/health_warnings.json`).
 
 ## Coverage: subsidiary aliases and the Simplify fallback
 
@@ -216,7 +222,8 @@ from the PGDG apt repo (`PG_CLIENT_VERSION` overrides; its major must be >= the 
 The worker connects through the Supabase **session pooler** (port 5432): the direct host can be
 IPv6-only, the shared pooler is IPv4. `jobhunt doctor` checks the three required env vars,
 database reachability, schema version, and a key encrypt/decrypt round-trip; it prints no secret
-values and exits non-zero on any failure. v2 shares no VM, database or webhook with v1.
+values and exits non-zero on any failure. With the LLM review enabled and a key set it also makes
+one real call (skip with `--no-live`). v2 shares no VM, database or webhook with v1.
 
 ## CLI
 

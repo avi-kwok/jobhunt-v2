@@ -1,11 +1,14 @@
 """CLI: db init, keygen, subscriber admin, scan without LLM (offline)."""
 
 import json
+import re
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 from conftest import hook_url
 from typer.testing import CliRunner
 
-from jobhunt import cli, db
+from jobhunt import cli, db, health
 
 runner = CliRunner()
 TOKEN = "A" * 64
@@ -564,3 +567,221 @@ def test_empty_board_failed_ping_retries_next_scan(tmp_path, monkeypatch):
         admin.respond(204)
         _empty_scan(conn)
         assert json.loads(cli.EMPTY_BOARDS_PATH.read_text())["ServiceNow"]["warned"] is True
+
+
+# ---- scan history + health alerts -----------------------------------------
+
+
+def _report():
+    r = cli.scheduler.ScanReport()
+    r.total_seconds = 12.345
+    r.scanned, r.errored = 3, 1
+    r.companies = [
+        {"name": "A", "host": "a.myworkdayjobs.com", "seconds": 1.0, "jobs": 4, "error": None, "ats": "workday"},
+        {"name": "B", "host": "a.myworkdayjobs.com", "seconds": 1.0, "jobs": 0, "error": "HTTP 500", "ats": "workday"},
+        {"name": "C", "host": "api.lever.co", "seconds": 1.0, "jobs": 2, "error": None, "ats": "lever"},
+    ]
+    r.hosts = {
+        "a.myworkdayjobs.com": {"requests": 9, "429": 2, "403": 0, "5xx": 1, "retries": 3},
+        "api.lever.co": {"requests": 4, "429": 0, "403": 0, "5xx": 0, "retries": 0},
+    }
+    return r
+
+
+def _followup(report, *, tiebreak=None, configured=None):
+    cfg = SimpleNamespace(companies=[SimpleNamespace(ats=a) for a, n in (configured or {"workday": 5, "lever": 2}).items()
+                                     for _ in range(n)] + [SimpleNamespace(ats="simplify")])
+    cli._scan_history_followup(report, cfg, tiebreak, 7, 3, {"sent": 2, "failed": 1})
+
+
+def _lines():
+    return [json.loads(x) for x in cli.SCAN_HISTORY_PATH.read_text().splitlines()]
+
+
+def test_history_line_shape_and_per_ats_aggregation(monkeypatch):
+    monkeypatch.delenv("ADMIN_WEBHOOK_URL", raising=False)
+    cli._write_json(cli.HALTED_PATH, {"X": {}, "Y": {}})
+    rep = _report()
+    rep.failures = {"a.myworkdayjobs.com": {"status": 500, "cf_mitigated": None}}
+    _followup(rep)
+    (line,) = _lines()
+    assert line["total_seconds"] == 12.35 and line["companies_scanned"] == 3
+    assert (line["companies_errored"], line["new_postings"], line["eligible"]) == (1, 7, 3)
+    assert (line["alerts_sent"], line["alerts_failed"], line["halted"]) == (2, 1, 2)
+    assert line["llm"] == {"calls": 0, "decided": 0, "fell_back": 0, "capped": 0, "last_error": None}
+    assert line["ats"]["workday"] == {"configured": 5, "scanned": 2, "errored": 1, "jobs": 4, "requests": 9,
+                                      "429": 2, "403": 0, "5xx": 1, "retries": 3}
+    assert line["ats"]["lever"]["configured"] == 2 and line["ats"]["lever"]["requests"] == 4
+    assert "simplify" not in line["ats"]
+    assert line["top_hosts"][0] == {"host": "a.myworkdayjobs.com", "requests": 9, "companies": 2, "jobs": 4}
+    assert line["failures"] == rep.failures
+    _followup(_report())
+    assert "failures" not in _lines()[1]
+
+
+def test_history_llm_counters_and_top_hosts_line(monkeypatch):
+    monkeypatch.delenv("ADMIN_WEBHOOK_URL", raising=False)
+    tb = SimpleNamespace(calls=5, decided=0, fallbacks=5, capped=2, last_error="BadRequestError 400")
+    out = []
+    monkeypatch.setattr(cli.console, "print", lambda *a, **k: out.append(str(a[0])))
+    _followup(_report(), tiebreak=tb)
+    assert _lines()[0]["llm"] == {"calls": 5, "decided": 0, "fell_back": 5, "capped": 2,
+                                  "last_error": "BadRequestError 400"}
+    assert "[dim]top hosts: a.myworkdayjobs.com 9 req / 4 jobs, api.lever.co 4 req / 2 jobs[/]" in out
+
+
+def test_history_retention_rewrites_only_when_oldest_expired():
+    from jobhunt import health
+
+    now = datetime.now(timezone.utc)
+    path = cli.SCAN_HISTORY_PATH
+
+    def line(days):
+        return json.dumps({"ts": (now - timedelta(days=days)).isoformat(), "d": days}) + "\n"
+
+    path.write_text(line(10) + line(1))
+    health.append_history(path, {"ts": now.isoformat(), "d": 0}, now)
+    assert [e["d"] for e in _lines()] == [10, 1, 0]
+    path.write_text(line(100) + line(95) + line(80) + line(1))
+    health.append_history(path, {"ts": now.isoformat(), "d": 0}, now)
+    assert [e["d"] for e in _lines()] == [80, 1, 0]
+
+
+def test_history_write_failure_does_not_raise(monkeypatch):
+    monkeypatch.delenv("ADMIN_WEBHOOK_URL", raising=False)
+    monkeypatch.setattr(cli.health, "append_history", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
+    _followup(_report())  # prints a warning, no exception
+
+
+def _hist_line(now, mins_ago, *, llm=None, ats=None, failures=None):
+    e = {"ts": (now - timedelta(minutes=mins_ago)).isoformat(), "companies_scanned": 1,
+         "llm": llm or {"calls": 0, "decided": 0, "fell_back": 0, "capped": 0, "last_error": None},
+         "ats": ats or {}}
+    if failures:
+        e["failures"] = failures
+    return e
+
+
+def _write_hist(lines):
+    cli.SCAN_HISTORY_PATH.write_text("".join(json.dumps(e) + "\n" for e in lines))
+
+
+def _pings(monkeypatch, ok=True):
+    sent = []
+    monkeypatch.setattr(cli, "_admin_status", lambda title, fields, color: sent.append((title, fields)) or ok)
+    return sent
+
+
+def _health():
+    cli._health_followup()
+
+
+def test_health_llm_alert_needs_six_scans_all_undecided(monkeypatch):
+    now = datetime.now(timezone.utc)
+    bad = {"calls": 3, "decided": 0, "fell_back": 3, "capped": 0, "last_error": "BadRequestError 400"}
+    good = {**bad, "decided": 1}
+    sent = _pings(monkeypatch)
+    _write_hist([_hist_line(now, 60 - i, llm=bad) for i in range(5)])
+    _health()
+    assert sent == []
+    _write_hist([_hist_line(now, 70, llm=good)] + [_hist_line(now, 60 - i, llm=bad) for i in range(5)])
+    _health()
+    assert sent == []  # only 5 failing scans among the latest 6
+    _write_hist([_hist_line(now, 70, llm=good)] + [_hist_line(now, 60 - i, llm=bad) for i in range(6)]
+                + [_hist_line(now, 1)])  # a scan without LLM calls is skipped
+    _health()
+    assert len(sent) == 1 and "LLM review failing" in sent[0][0] and "BadRequestError 400" in sent[0][1][0][1]
+
+
+def _ats_row(configured=3, scanned=0, requests=0):
+    return {"configured": configured, "scanned": scanned, "errored": 0, "jobs": 0, "requests": requests}
+
+
+def test_health_dark_ats_alert(monkeypatch):
+    now = datetime.now(timezone.utc)
+    sent = _pings(monkeypatch)
+    dark = lambda n: [_hist_line(now, 30 * i, ats={"workday": _ats_row(), "lever": _ats_row(2, 2)})  # noqa: E731
+                      for i in range(n)]
+    _write_hist(dark(health.DARK_MIN_SCANS - 1))
+    _health()
+    assert sent == []  # fewer than DARK_MIN_SCANS lines in the window
+    _write_hist(dark(30))
+    _health()
+    assert len(sent) == 1 and "workday: none of 3 companies scanned for 24 h" in sent[0][1][0][1]
+    lines = dark(30)
+    lines[7]["ats"]["workday"]["scanned"] = 1  # it scanned once in the window
+    sent.clear()
+    cli.HEALTH_WARN_PATH.unlink()
+    _write_hist(lines)
+    _health()
+    assert sent == []
+
+
+def test_health_volume_alert(monkeypatch):
+    now = datetime.now(timezone.utc)
+    sent = _pings(monkeypatch)
+    prior = [_hist_line(now, 30 * (i + 1), ats={"workday": _ats_row(3, 3, 100)}) for i in range(48)]
+    _write_hist(prior + [_hist_line(now, 0, ats={"workday": _ats_row(3, 3, 150)})])
+    _health()
+    assert sent == []  # 150 is not above 1.5 x 100
+    _write_hist(prior + [_hist_line(now, 0, ats={"workday": _ats_row(3, 3, 151)})])
+    _health()
+    assert len(sent) == 1 and "151 requests" in sent[0][1][0][1] and "median 100" in sent[0][1][0][1]
+    sent.clear()
+    cli.HEALTH_WARN_PATH.unlink()
+    _write_hist(prior[:47] + [_hist_line(now, 0, ats={"workday": _ats_row(3, 3, 900)})])
+    _health()
+    assert sent == []  # too little history
+    _write_hist([_hist_line(now, 30 * (i + 1), ats={"workday": _ats_row(3, 3, 99)}) for i in range(48)]
+                + [_hist_line(now, 0, ats={"workday": _ats_row(3, 3, 900)})])
+    _health()
+    assert sent == []  # median below 100
+
+
+def test_health_alert_cooldown_and_failed_post_retry(monkeypatch):
+    now = datetime.now(timezone.utc)
+    bad = {"calls": 3, "decided": 0, "fell_back": 3, "capped": 0, "last_error": "E"}
+    _write_hist([_hist_line(now, 60 - i, llm=bad) for i in range(6)])
+    sent = _pings(monkeypatch, ok=False)
+    _health()
+    assert len(sent) == 1 and not cli.HEALTH_WARN_PATH.exists()  # post failed: no cooldown
+    sent = _pings(monkeypatch, ok=True)
+    _health()
+    assert len(sent) == 1 and "llm" in json.loads(cli.HEALTH_WARN_PATH.read_text())
+    _health()
+    assert len(sent) == 1  # within 24 h
+    cli.HEALTH_WARN_PATH.write_text(json.dumps({"llm": (now - timedelta(hours=25)).isoformat()}))
+    _health()
+    assert len(sent) == 2
+
+
+def test_health_followup_survives_missing_and_corrupt_files(monkeypatch):
+    sent = _pings(monkeypatch)
+    _health()
+    cli.SCAN_HISTORY_PATH.write_text("not json\n[1]\n{\"ts\": 5}\n")
+    cli.HEALTH_WARN_PATH.write_text("garbage")
+    _health()
+    assert sent == []
+
+
+def test_scan_prints_start_line_writes_history_and_top_hosts(tmp_path, monkeypatch):
+    path, _ = _scan_setup(tmp_path, monkeypatch, n=1)
+
+    def ingest(cfg, conn, errors, resolved, *, report, **kw):
+        report.scanned = 1
+        report.companies = [{"name": "A", "host": "h.example", "seconds": 1.0, "jobs": 2, "error": None,
+                             "ats": "greenhouse"}]
+        report.hosts = {"h.example": {"requests": 5, "429": 0, "403": 0, "5xx": 0, "retries": 0}}
+        return []
+
+    monkeypatch.setattr(cli.pipeline, "ingest", ingest)
+    r = runner.invoke(cli.app, ["scan", "--db", path, "--force", "--no-jitter"], env={"COLUMNS": "300"})
+    assert r.exit_code == 0, r.output
+    first = r.output.index("scan start ")
+    assert first < r.output.index("Scanning ")
+    assert re.search(r"scan start \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00\n", r.output)
+    assert "top hosts: h.example 5 req / 2 jobs" in r.output
+    (line,) = _lines()
+    assert line["companies_scanned"] == 1 and line["top_hosts"][0]["host"] == "h.example"
+    seed = runner.invoke(cli.app, ["scan", "--db", path, "--seed", "--no-jitter"], env={"COLUMNS": "300"})
+    assert "scan start" not in seed.output and len(_lines()) == 1

@@ -98,6 +98,7 @@ class ScanReport:
     breaker_hosts: list[str] = field(default_factory=list)
     companies: list[dict] = field(default_factory=list)  # name, host, seconds, jobs, error
     hosts: dict[str, dict[str, int]] = field(default_factory=dict)
+    failures: dict[str, dict] = field(default_factory=dict)  # host -> first failed response
 
     def to_dict(self) -> dict:
         slowest = sorted(self.companies, key=lambda c: c["seconds"], reverse=True)[:TOP_SLOWEST]
@@ -112,6 +113,7 @@ class ScanReport:
             "breaker_hosts": self.breaker_hosts,
             "slowest_companies": slowest,
             "hosts": self.hosts,
+            "failures": self.failures,
         }
 
 
