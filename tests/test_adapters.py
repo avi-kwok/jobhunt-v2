@@ -10,7 +10,7 @@ from jobhunt.adapters.base import html_to_text
 from jobhunt.adapters.greenhouse import GreenhouseAdapter
 from jobhunt.adapters.lever import LeverAdapter
 from jobhunt.adapters.ashby import AshbyAdapter
-from jobhunt.adapters.workday import SEARCH_TERMS, WorkdayAdapter
+from jobhunt.adapters.workday import SEARCH_TERMS, WorkdayAdapter, _external_id
 from jobhunt.adapters.amazon import BASE_QUERIES, AmazonAdapter
 from jobhunt.models import CompanyConfig, Job
 
@@ -106,6 +106,33 @@ def test_ashby_parses():
     )
     assert jobs[0].location == "Remote"
     assert jobs[0].url.endswith("/ramp/x1")
+
+
+@pytest.mark.parametrize("path,bullets,want", [
+    ("/job/Los-Angeles-California/Software-Engineer--Audio--Level-4_R0047695-1", ["R0047695"], "R0047695"),
+    ("/job/X/Eng_R_107216", ["R_107216"], "R_107216"),
+    ("/job/X/Eng_JR_055882", ["JR_055882"], "JR_055882"),
+    ("/job/X/Eng_R26_1126", ["R26_1126"], "R26_1126"),
+    ("/job/Tokyo---Japan/Senior-Manufacturing-Associate-II--Moderna-Enzymatics_R20333",
+     ["Tokyo - Japan", "Drug Manufacturing", "R20333"], "R20333"),
+    ("/job/Florida-Remote-Work/Senior-Solutions-Architect---US-Remote_R69288-1",
+     ["Florida Remote Work", "R69288"], "R69288"),
+    ("/job/India-Bengaluru-Karnataka/Security-Engineer_JREQ202805",
+     ["Bangalore", "Karnataka", "JREQ202805"], "JREQ202805"),
+    ("/job/X/Eng_R0047689", ["H127RI"], "H127RI"),
+    ("/job/London/Eng_R1", ["London", "R1"], "R1"),
+    ("/job/X/Eng_R1", [], "/job/X/Eng_R1"),
+])
+def test_workday_external_id(path, bullets, want):
+    assert _external_id(path, bullets) == want
+
+
+def test_workday_same_location_bullet_distinct_requisitions_stay_distinct():
+    mk = lambda r: WorkdayAdapter._to_job(
+        {"title": "T", "externalPath": f"/job/Tokyo/T_{r}", "bulletFields": ["Tokyo", r]},
+        "https://a.wd5.myworkdayjobs.com/c", CompanyConfig(name="A", ats="workday"))
+    a, b = mk("R1"), mk("R2")
+    assert a.external_id == "R1" and b.external_id == "R2" and a.uid != b.uid
 
 
 @respx.mock

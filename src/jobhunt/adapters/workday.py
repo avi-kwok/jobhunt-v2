@@ -205,6 +205,19 @@ def find_intern_facets(facets: list[dict] | None) -> dict[str, list[str]]:
     return found
 
 
+def _external_id(external_path: str, bullets: list) -> str:
+    """The stable posting id: the first bullet that is the requisition id.
+
+    externalPath ends with "_<req id>" (optionally "-<digits>"); on a few boards
+    (Intel, Moderna, Motorola Solutions, Thomson Reuters, Corpay) bulletFields[0] is a
+    location and the req id is a later bullet. No match -> bulletFields[0], else the path.
+    """
+    for b in map(str, bullets):
+        if b and re.search(r"_" + re.escape(b) + r"(-\d+)?$", external_path):
+            return b
+    return str(bullets[0]) if bullets else external_path
+
+
 def _whole_board(payload: dict) -> bool:
     """True when a discovery payload describes a small board we can list whole.
 
@@ -490,8 +503,7 @@ class WorkdayAdapter(Adapter):
         external_path = p.get("externalPath", "")
         full_url = job_base + external_path if external_path else job_base
         bullets = p.get("bulletFields") or []
-        # bulletFields often carries the req id; use it as the stable id.
-        external_id = str(bullets[0]) if bullets else external_path
+        external_id = _external_id(external_path, bullets)
         description = " | ".join(str(b) for b in bullets) or None
         posted_at = None  # the list endpoint only gives a relative string…
         days = posted_days(p.get("postedOn")) if whole_board else None
