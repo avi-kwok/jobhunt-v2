@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .classify import Classification
+from .llm_tiebreak import LLM_TAG
 from .models import Job
 
 DEFAULT_DB_PATH = Path("jobhunt_v2.db")
@@ -711,6 +712,22 @@ def candidate_rows(conn: Conn, activated_at: str) -> list:
         "WHERE t.eligible = 1 AND p.first_seen_at >= ?",
         (activated_at,),
     ).fetchall()
+
+
+def rejudge_rows(conn: Conn, since: str) -> list:
+    """Postings first seen at/after `since` with a level and a rules-only rejection (or none),
+    joined with their tags, minus those the LLM already judged."""
+    rows = conn.execute(
+        "SELECT p.*, t.eligible, t.reject_reason, t.categories, t.level, t.countries, "
+        "t.cities, t.remote, t.location_opaque, t.rules_version, t.terms "
+        "FROM postings p JOIN posting_tags t ON t.uid = p.uid "
+        "WHERE p.first_seen_at >= ? AND t.level IS NOT NULL "
+        # the one rules-only rejection the LLM can overturn (text from classify.classify)
+        "AND (t.reject_reason IS NULL OR t.reject_reason = 'no swe-category term in title') "
+        "ORDER BY p.first_seen_at",
+        (since,),
+    ).fetchall()
+    return [r for r in rows if LLM_TAG not in json.loads(r["categories"])]
 
 
 def _stale_cutoff(now: datetime | None = None) -> str:

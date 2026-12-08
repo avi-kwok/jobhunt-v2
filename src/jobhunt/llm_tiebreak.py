@@ -77,7 +77,7 @@ SCHEMA = {
     "properties": {
         "is_software_role": {"type": "boolean"},
         "undergrad_eligible": {"type": "boolean"},
-        "level": {"type": ["string", "null"], "enum": ["internship", "coop", None]},
+        "level": {"anyOf": [{"type": "string", "enum": ["internship", "coop"]}, {"type": "null"}]},
         "terms": {"type": "array", "items": {"type": "string"}},
         "reason": {"type": "string"},
     },
@@ -157,6 +157,20 @@ def build_prompt(job: Job) -> str:
         "</posting>\n"
         "Review this posting."
     )
+
+
+def request_kwargs(model: str, system: str, job: Job) -> dict:
+    """The messages.create arguments for one review (shared by the tie-break and doctor)."""
+    return {
+        "model": model,
+        "max_tokens": MAX_TOKENS,
+        "system": system,
+        "messages": [{"role": "user", "content": build_prompt(job)}],
+        "output_config": {
+            "effort": "low",
+            "format": {"type": "json_schema", "schema": SCHEMA},
+        },
+    }
 
 
 def parse_verdict(resp) -> Verdict | None:
@@ -241,25 +255,15 @@ class TieBreaker:
                 job = job.model_copy(update={"description": desc})
         try:
             resp = self.client.messages.create(
-                model=self.cfg.model,
-                max_tokens=MAX_TOKENS,
-                system=system,
-                messages=[{"role": "user", "content": build_prompt(job)}],
-                output_config={
-                    "effort": "low",
-                    "format": {"type": "json_schema", "schema": SCHEMA},
-                },
+                **request_kwargs(self.cfg.model, system, job)
             )
         except Exception as exc:  # noqa: BLE001 - any API failure -> rules verdict, never crash
             self.fallbacks += 1
-            self.last_error = redact(type(exc).__name__)
+            code = getattr(exc, "status_code", None)  # class + HTTP status only, never the message
+            self.last_error = redact(f"{type(exc).__name__} {code}" if code else type(exc).__name__)
             self._record(0, 0)
             return None
-        usage = getattr(resp, "usage", None)
-        self._record(
-            int(getattr(usage, "input_tokens", 0) or 0),
-            int(getattr(usage, "output_tokens", 0) or 0),
-        )
+        self.record_usage(resp)
         verdict = parse_verdict(resp)
         if verdict is None:
             self.fallbacks += 1
@@ -269,6 +273,13 @@ class TieBreaker:
             self.rejected += not (verdict.is_swe and verdict.undergrad_ok)
         return verdict
 
+    def record_usage(self, resp) -> None:
+        usage = getattr(resp, "usage", None)
+        self._record(
+            int(getattr(usage, "input_tokens", 0) or 0),
+            int(getattr(usage, "output_tokens", 0) or 0),
+        )
+
     def _record(self, input_tokens: int, output_tokens: int) -> None:
         try:
             _add_usage(self.usage_path, input_tokens, output_tokens)
@@ -277,10 +288,11 @@ class TieBreaker:
 
     def summary(self) -> str:
         u = read_usage(self.usage_path)
+        err = f"; last error: {self.last_error}" if self.fallbacks and self.last_error else ""
         return (
             f"LLM tie-break: {self.calls} call(s) this scan ({self.decided} decided, "
             f"{self.rejected} rejected, {self.fallbacks} fell back, {self.capped} capped); today {u['calls']} call(s), "
-            f"${u['usd']:.4f} of ${self.cfg.daily_usd_cap:.2f}"
+            f"${u['usd']:.4f} of ${self.cfg.daily_usd_cap:.2f}{err}"
         )
 
 

@@ -8,6 +8,7 @@ import random
 import subprocess
 import sys
 import time
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -20,6 +21,7 @@ from . import adapters  # noqa: F401 - registers adapters
 from . import db as v2db
 from . import crypto, llm_tiebreak, pipeline, scheduler, security, webhooks
 from .budget import BudgetExceeded, BudgetGuard  # tailor + `budget` command only
+from .classify import Classification, classify
 from .config import load_config
 from .models import LLMTiebreakConfig
 from .notifier import DiscordHTTPError, DiscordNotifier
@@ -446,6 +448,81 @@ def _llm_today(cfg) -> dict:
 def _llm_line(info: dict) -> str:
     line = f"{info['calls']} calls · ${info['usd']:.4f} of ${info['cap']:.2f}"
     return line if info["status"].startswith("enabled") else f"{info['status']} · {line}"
+
+
+# ---- rejudge --------------------------------------------------------------
+
+
+@app.command()
+def rejudge(
+    since: str = typer.Option(None, "--since", help="YYYY-MM-DD: review postings first seen from this date."),
+    out: Path = typer.Option(None, "--out", help="Phase 1: write proposed changes to this JSON file (no DB writes)."),
+    apply: Path = typer.Option(None, "--apply", help="Phase 2: write a reviewed --out file to the DB (no LLM calls)."),
+    max_calls: int = typer.Option(1000, "--max-calls", help="LLM call cap for this run."),
+    db_path: str = typer.Option(None, "--db", help=DB_HELP),
+) -> None:
+    """Re-run the LLM review for postings classified while it was down (two phases)."""
+    if (out is None) == (apply is None) or (out is not None and since is None) or (apply and since):
+        console.print("[red]Use either `--since DATE --out FILE` or `--apply FILE`.[/]")
+        raise typer.Exit(2)
+    if apply is not None:
+        entries = json.loads(apply.read_text())
+        conn = v2db.connect(db_path)
+        try:
+            known = {r[0] for r in conn.execute("SELECT uid FROM postings").fetchall()}
+            items = [(e["uid"], Classification(**e["new"])) for e in entries if e["uid"] in known]
+            v2db.upsert_tags_many(conn, items)
+        finally:
+            conn.close()
+        console.print(f"Wrote {len(items)} tag(s); {sum(c.eligible for _, c in items)} now eligible.")
+        return
+    try:
+        datetime.fromisoformat(since)
+    except ValueError:
+        console.print("[red]--since must be YYYY-MM-DD.[/]")
+        raise typer.Exit(2)
+    cfg = load_config()
+    tiebreak = _make_tiebreak(cfg)
+    if tiebreak is None:
+        console.print("[red]LLM tie-break is disabled or ANTHROPIC_API_KEY is not set.[/]")
+        raise typer.Exit(1)
+    tiebreak.describe = lambda job: None  # old postings may be closed; no board traffic from an admin re-run
+    # caps are per scan: raise them for this run on a copy, leaving the loaded config alone
+    tiebreak.cfg = tiebreak.cfg.model_copy(
+        update={"max_calls_per_scan": max_calls, "max_generic_calls_per_scan": max_calls}
+    )
+    conn = v2db.connect(db_path)
+    try:
+        rows = v2db.rejudge_rows(conn, since)
+    finally:
+        conn.close()
+    entries, to_ok, to_rej = [], 0, 0
+    for row in rows:
+        old = v2db.tags_from_row(row)
+        before = tiebreak.decided
+        new = classify(v2db.job_from_row(row), cfg.criteria, cfg.location_tiers, tiebreak)
+        if tiebreak.decided == before or (new.eligible, new.reject_reason, new.categories) == (
+            old.eligible, old.reject_reason, old.categories
+        ):
+            continue
+        to_ok += new.eligible and not old.eligible
+        to_rej += old.eligible and not new.eligible
+        entries.append({
+            "uid": row["uid"], "company": row["company"], "title": row["title"],
+            "location_raw": row["location_raw"], "url": row["url"],
+            "first_seen_at": row["first_seen_at"], "last_seen_at": row["last_seen_at"],
+            "old": {"eligible": old.eligible, "reject_reason": old.reject_reason, "categories": old.categories},
+            "new": asdict(new),
+        })
+    out.write_text(json.dumps(entries, indent=2))
+    console.print(
+        f"{len(rows)} row(s) considered; {tiebreak.calls} LLM call(s): {tiebreak.decided} decided, "
+        f"{tiebreak.fallbacks} fell back, {tiebreak.capped} capped. "
+        f"{to_ok} rejected -> eligible, {to_rej} eligible -> rejected; {len(entries)} change(s) in {out}."
+    )
+    if tiebreak.capped:
+        console.print(f"[yellow]{tiebreak.capped} row(s) left unjudged (call cap {max_calls}).[/]")
+    console.print(f"[dim]{escape(tiebreak.summary())}[/]")
 
 
 # ---- list-matches ---------------------------------------------------------

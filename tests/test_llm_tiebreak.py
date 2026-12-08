@@ -201,6 +201,35 @@ def test_errors_refusal_malformed_fall_back_to_rules(cfg, result):
         assert FAKE_KEY not in (tb.last_error or "") and FAKE_KEY not in tb.summary()
 
 
+def test_last_error_has_class_and_status_but_not_message(cfg):
+    class BadRequestError(Exception):
+        status_code = 400
+
+    tb = make_tb(FakeClient(BadRequestError(f"echo {FAKE_KEY} posting text")))
+    classify(job("Platform Engineer Intern"), cfg.criteria, cfg.location_tiers, tb)
+    assert tb.last_error == "BadRequestError 400"
+    assert "; last error: BadRequestError 400" in tb.summary()
+    assert "last error" not in make_tb(FakeClient()).summary()
+
+
+def test_schema_has_no_list_type_with_enum():
+    def walk(node):
+        if isinstance(node, dict):
+            assert not (isinstance(node.get("type"), list) and "enum" in node), node
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    walk(llm_tiebreak.SCHEMA)
+
+
+@pytest.mark.parametrize("level", [None, "internship", "coop"])
+def test_parse_verdict_accepts_each_level(level):
+    assert llm_tiebreak.parse_verdict(review_resp(level=level)).is_swe is True
+
+
 def test_anthropic_sdk_errors_are_caught(cfg):
     import anthropic
     import httpx2
@@ -544,3 +573,134 @@ def test_prereject_support_writer_recruiter_make_no_call(cfg):
         c = classify(job(t), cfg.criteria, cfg.location_tiers, make_tb(client))
         assert not c.eligible, t
     assert client.calls == []
+
+
+# ---- rejudge ----------------------------------------------------------------
+
+
+def _rejudge_db(cfg, tmp_path):
+    """Rows: 1 eligible SWE (LLM will reject), 2 rules-rejected ambiguous (LLM will accept),
+    3 LLM-tagged, 4 too old, 5 no level, 6 eligible but the call fails."""
+    path = str(tmp_path / "rj.db")
+    conn = db.connect(path)
+    specs = [
+        (job("Software Engineer Intern", i=1), "2026-11-20T00:00:00+00:00", None),
+        (job("Systems Engineer Intern", company="Lockheed Martin", i=2), "2026-11-21T00:00:00+00:00", None),
+        (job("Software Engineer Intern", i=3), "2026-11-22T00:00:00+00:00", ["swe", "llm"]),
+        (job("Software Engineer Intern", i=4), "2026-10-01T00:00:00+00:00", None),
+        (job("Software Engineer", i=5), "2026-11-23T00:00:00+00:00", None),
+        (job("Software Developer Intern", i=6), "2026-11-24T00:00:00+00:00", None),
+    ]
+    for j, seen, cats in specs:
+        db.insert_posting(conn, j, seen)
+        c = classify(j, cfg.criteria, cfg.location_tiers)
+        if cats:
+            c.categories = cats
+        db.upsert_tags(conn, j.uid, c)
+    conn.close()
+    return path
+
+
+def _rejudge(monkeypatch, cfg, client, args, **over):
+    tb = make_tb(client, **over)
+    monkeypatch.setattr(cli, "load_config", lambda: cfg)
+    monkeypatch.setattr(cli, "_make_tiebreak", lambda c: tb)
+    return runner.invoke(cli.app, ["rejudge", *args]), tb
+
+
+def _dump(path):
+    conn = db.connect(path)
+    try:
+        return [tuple(r) for r in conn.execute("SELECT * FROM posting_tags ORDER BY uid").fetchall()]
+    finally:
+        conn.close()
+
+
+def test_rejudge_selects_only_intended_rows(cfg, tmp_path):
+    path = _rejudge_db(cfg, tmp_path)
+    conn = db.connect(path)
+    rows = db.rejudge_rows(conn, "2026-11-01")
+    conn.close()
+    assert [r["uid"].split(":")[2] for r in rows] == ["1", "2", "6"]
+
+
+def test_rejudge_out_writes_no_db_and_lists_flips(monkeypatch, cfg, tmp_path):
+    path, out = _rejudge_db(cfg, tmp_path), tmp_path / "out.json"
+    before = _dump(path)
+    client = FakeClient(review_resp(software=False, reason="hardware"), review_resp(), RuntimeError("x"))
+    r, tb = _rejudge(monkeypatch, cfg, client,
+                     ["--since", "2026-11-01", "--out", str(out), "--db", path])
+    assert r.exit_code == 0, r.output
+    assert _dump(path) == before
+    entries = json.loads(out.read_text())
+    by_id = {e["uid"].split(":")[2]: e for e in entries}
+    assert sorted(by_id) == ["1", "2"]  # the failed call (6) produces no entry
+    a, b = by_id["1"], by_id["2"]
+    assert a["old"]["eligible"] and not a["new"]["eligible"]
+    assert a["new"]["reject_reason"] == "llm: hardware" and a["new"]["categories"] == ["llm"]
+    assert not b["old"]["eligible"] and b["new"]["eligible"] and b["new"]["categories"] == ["swe", "llm"]
+    assert b["old"]["reject_reason"] == "no swe-category term in title"
+    assert {"uid", "company", "title", "location_raw", "url", "first_seen_at", "last_seen_at"} <= set(a)
+    assert "1 rejected -> eligible, 1 eligible -> rejected" in r.output and "1 fell back" in r.output
+    assert "last error: RuntimeError" in r.output
+
+
+def test_rejudge_reports_capped_rows(monkeypatch, cfg, tmp_path):
+    path, out = _rejudge_db(cfg, tmp_path), tmp_path / "out.json"
+    r, tb = _rejudge(monkeypatch, cfg, FakeClient(review_resp(software=False)),
+                     ["--since", "2026-11-01", "--out", str(out), "--max-calls", "1", "--db", path],
+                     max_calls_per_scan=5)
+    assert r.exit_code == 0 and tb.calls == 1 and tb.capped == 2
+    assert "2 row(s) left unjudged" in r.output
+
+
+def test_rejudge_apply_writes_tags_and_is_idempotent(monkeypatch, cfg, tmp_path):
+    path, out = _rejudge_db(cfg, tmp_path), tmp_path / "out.json"
+    _rejudge(monkeypatch, cfg, FakeClient(review_resp(software=False), review_resp(), RuntimeError("x")),
+             ["--since", "2026-11-01", "--out", str(out), "--db", path])
+    entries = json.loads(out.read_text())
+    entries.append({**entries[0], "uid": "gone:Acme:999"})  # no longer in the DB
+    out.write_text(json.dumps(entries))
+    r = runner.invoke(cli.app, ["rejudge", "--apply", str(out), "--db", path])
+    assert r.exit_code == 0 and "Wrote 2 tag(s); 1 now eligible." in r.output
+    after = _dump(path)
+    r2 = runner.invoke(cli.app, ["rejudge", "--apply", str(out), "--db", path])
+    assert r2.exit_code == 0 and "Wrote 2 tag(s)" in r2.output
+    conn = db.connect(path)
+    rows = {r["uid"].split(":")[2]: db.tags_from_row(r) for r in conn.execute("SELECT * FROM posting_tags").fetchall()}
+    conn.close()
+    assert not rows["1"].eligible and rows["2"].eligible and len(after) == 6
+
+
+def test_rejudge_argument_validation(monkeypatch, cfg, tmp_path):
+    path, f = str(tmp_path / "x.db"), str(tmp_path / "f.json")
+    for args in ([], ["--since", "2026-11-01"], ["--out", f], ["--apply", f, "--out", f],
+                 ["--apply", f, "--since", "2026-11-01"], ["--since", "bad", "--out", f]):
+        r, _ = _rejudge(monkeypatch, cfg, FakeClient(), [*args, "--db", path])
+        assert r.exit_code == 2, args
+
+
+def test_rejudge_exits_nonzero_without_tiebreak(monkeypatch, cfg, tmp_path):
+    monkeypatch.setattr(cli, "load_config", lambda: cfg)
+    monkeypatch.setattr(cli, "_make_tiebreak", lambda c: None)
+    r = runner.invoke(cli.app, ["rejudge", "--since", "2026-11-01", "--out", str(tmp_path / "o.json"),
+                                "--db", str(tmp_path / "x.db")])
+    assert r.exit_code == 1 and "ANTHROPIC_API_KEY" in r.output
+
+
+def test_rejudge_never_fetches_board_descriptions(monkeypatch, cfg, tmp_path):
+    def boom(job):
+        raise AssertionError("board request during rejudge")
+
+    monkeypatch.setattr(llm_tiebreak, "_workday_description", boom)
+    path = str(tmp_path / "wd.db")
+    conn = db.connect(path)
+    j = Job(source="workday", company="Acme", external_id="1", title="IT Co-op Student",
+            url="https://jobs.example/1", location="Toronto, ON")
+    db.insert_posting(conn, j, "2026-11-20T00:00:00+00:00")
+    db.upsert_tags(conn, j.uid, classify(j, cfg.criteria, cfg.location_tiers))
+    conn.close()
+    r, tb = _rejudge(monkeypatch, cfg, FakeClient(review_resp()),
+                     ["--since", "2026-11-01", "--out", str(tmp_path / "o.json"), "--db", path])
+    assert r.exit_code == 0, r.output
+    assert tb.calls == 1 and tb.decided == 1
