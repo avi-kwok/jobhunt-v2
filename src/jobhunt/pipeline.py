@@ -50,7 +50,7 @@ def fetch_company(company, errors: list[str]) -> list[Job]:
         err = scheduler.FetchError(f"{company.name} ({company.ats}): {exc}")
         err.error_class = scheduler.error_class_of(exc)
         errors.append(err)
-        return []
+        return list(getattr(exc, "partial", ()))  # a bot challenge keeps what was fetched before it
 
 
 def order_companies(companies: list, politeness) -> list:
@@ -116,6 +116,11 @@ def ingest(
         report.scanned += 1
         report.errored += bool(out.errors)
         jobs = dedupe_by_uid(out.jobs)
+        seen_at = db.to_iso(now)
+        if out.error_class == "challenge":
+            # a cut-off listing must not become a board's silent first scan: the rest would alert later
+            known = {k: db.board_known(conn, k[0], k[1], seen_at, site=k[2]) for k in {_board_key(j) for j in jobs}}
+            jobs = [j for j in jobs if known[_board_key(j)]]
         report.companies.append({
             "name": out.company.name, "host": out.host, "seconds": round(out.seconds, 2),
             "jobs": len(jobs), "error": out.error_class,
@@ -126,7 +131,6 @@ def ingest(
         db.touch_postings(conn, [j.uid for j in jobs], now=now)
         stale: list[tuple[str, Classification]] = []
         fresh: list[Job] = []
-        seen_at = db.to_iso(now)
         new_jobs = db.insert_new_postings(conn, jobs, seen_at=seen_at)
         new_board = _new_boards(conn, new_jobs, seen_at)
         for job in new_jobs:
@@ -196,8 +200,11 @@ def resolve_opaque_locations(
     """Workday lists multi-location postings as "2 Locations", which would pass the
     CA/US gate unseen. For each new one, fetch the real locations (one detail request)
     and store them, so classify sees e.g. "Israel, Yokneam; Israel, Tel Aviv".
-    On failure the opaque value stays (and still passes). Returns how many resolved."""
+    On failure the opaque value stays (and still passes). Makes no request while Workday is
+    in caution (bot challenge this scan). Returns how many resolved."""
     n = 0
+    if base.STATS.in_caution("workday"):
+        return n
     for job in jobs:
         if job.source != "workday" or not _is_unresolved_location(job.location):
             continue

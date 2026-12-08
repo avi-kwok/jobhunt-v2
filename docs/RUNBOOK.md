@@ -219,9 +219,10 @@ cron only reads `origin/main`; it does not deploy (still `git pull` on the VM af
 
 Scans fetch up to `politeness.max_workers` companies at once, but never more than
 `politeness.per_host_concurrency` per API host (all Greenhouse companies share one host, each Workday
-tenant has its own). Eightfold companies are also capped at 3 at once, and every other platform whose companies each have their own host (Workday, Oracle HCM, iCIMS, Phenom, Avature, Radancy, SuccessFactors, JazzHR, BambooHR, Pinpoint, Recruitee) at 2, across all their hosts
+tenant has its own). Eightfold companies are also capped at 3 at once, and every other platform whose companies each have their own host (Oracle HCM, iCIMS, Phenom, Avature, Radancy, SuccessFactors, JazzHR, BambooHR, Pinpoint, Recruitee) at 2, across all their hosts
 (`scheduler.ATS_CONCURRENCY`), since both limit per client IP across tenants (Workday 429'd ~55 tenants
-in one scan on 2026-12-01). Any 429 on one host of a capped platform drops that platform's cap to 1 for the rest of the scan. The
+in one scan on 2026-12-01). Workday runs one tenant and one search at a time, with a jittered 0.5-1.0 s gap
+before every request. Any 429 on one host of a capped platform drops that platform's cap to 1 for the rest of the scan. The
 `company_delay_min..max` pause applies per host. A 429 slows that host for the
 rest of the scan (1 in flight, pause doubled); `breaker_threshold` (3) consecutive 429/403 answers trip
 its circuit breaker: its remaining companies are skipped this scan and tried first on the next one.
@@ -234,9 +235,24 @@ it goes into `logs/halted_companies.json` and later scans skip that company only
 on the same host too, keep polling. One red "🛑 Halted N companies (HTTP 429)" ping per scan lists them
 and their hosts; that scan sends no yellow warnings. A halt ends by itself 1 h after it started (the next
 scan polls the company again and prints the names), or sooner with `jobhunt halted resume "NAME"` /
-`jobhunt halted resume --all`. `jobhunt halted list` shows what is halted. Every scan appends its per-host 429 counts and halts to
+`jobhunt halted resume --all`. `jobhunt halted list` shows what is halted, why (manual / challenge strike n / rate limit) and when it resumes. Every scan appends its per-host 429 counts and halts to
 `logs/rate_history.jsonl` (last 2000 lines); `jobhunt halted history [--days N]` ranks hosts by 429s
 (total, scans with 429, times halted) to show whether limits are getting worse.
+
+**Bot challenge (Cloudflare).** An answer with `cf-mitigated: challenge` (Workday: HTTP 429 with an HTML
+body, no Retry-After) is a bot check, not a rate limit, so it is never retried: one request per company, no
+cooldown, no myworkdaysite.com fallback. Postings fetched before the challenge are kept (stored only for a
+board already known, so a cut-off listing never becomes a silent first scan). The first challenged company of an ATS puts that ATS in caution for the rest of
+the scan (Workday's request gap doubles; no location lookups or LLM description fetches), and once
+`politeness.challenge_stop_after` (8) of its last `politeness.challenge_window` (10) finished companies were challenged (a wave; a steady per-tenant rate does not count) the rest of the ATS is deferred (run first
+next scan). Each challenged company is halted (`logs/halted_companies.json`, reason `challenge`) for 30 minutes
+(shorter than the hourly Workday scan, so it is tried again on the next scan). Consecutive challenged scans are
+counted in `logs/challenge_strikes.json` and shown, they do not change the cool-off; a fetch with no error clears
+the strikes, and `jobhunt halted resume NAME` does not. Single challenges stay in the console and scan history; only
+a wave that stops an ATS sends the red "🛑 Bot challenge: N companies" ping (strike count per company), which
+replaces the 429 halt ping and the yellow warnings for those hosts. An ATS stopped by the
+limit is written to `logs/challenge_caution.json`; the next scan polls only half of its companies (deferred first)
+and clears the entry. Scan history keeps the evidence (`failures[host].cf_mitigated`, `challenge_stopped`).
 `Retry-After` (seconds or date, capped at 60 s) is always honored.
 
 **How to tell**

@@ -45,6 +45,16 @@ def make_client(timeout: float = DEFAULT_TIMEOUT) -> httpx.Client:
 RETRY_AFTER_CAP = 60.0  # never sleep longer than this on a server's Retry-After
 
 
+class BotChallenge(httpx.HTTPStatusError):
+    """The server answered with a Cloudflare bot challenge (header `cf-mitigated: challenge`).
+
+    Not a rate limit and not transient: request_with_retry raises it at once, never retries.
+    `partial` holds the postings already fetched from the company when the challenge arrived.
+    """
+
+    partial: tuple = ()
+
+
 class HostStats:
     """Thread-safe per-host request counters for ONE scan (reset by begin_scan()).
 
@@ -61,6 +71,7 @@ class HostStats:
         self._hosts: dict[str, dict[str, int]] = {}
         self._consec: dict[str, int] = {}
         self._first_fail: dict[str, dict] = {}
+        self._caution: set[str] = set()
 
     def _h(self, host: str) -> dict[str, int]:
         return self._hosts.setdefault(host, dict.fromkeys(self.FIELDS, 0))
@@ -88,6 +99,15 @@ class HostStats:
                 self._consec[host] = 0
                 if status >= 500:
                     h["5xx"] += 1
+
+    def caution(self, ats: str) -> None:
+        """Mark an ATS as being challenged this scan (adapters slow down, extras are skipped)."""
+        with self._lock:
+            self._caution.add(ats)
+
+    def in_caution(self, ats: str) -> bool:
+        with self._lock:
+            return ats in self._caution
 
     def record_transport_error(self, host: str) -> None:
         with self._lock:
@@ -150,6 +170,9 @@ def request_with_retry(
 ) -> httpx.Response:
     """Issue a request, retrying transient failures with exponential backoff.
 
+    A Cloudflare bot challenge (`cf-mitigated: challenge`, any status) raises BotChallenge on
+    the first answer: retrying only adds requests against the block.
+
     On HTTP 429/503 the server's `Retry-After` header (seconds or HTTP-date, capped at
     RETRY_AFTER_CAP) is honored instead of the exponential schedule; a little random jitter
     is added to every wait so retries don't hammer in lockstep. Every attempt is counted in
@@ -170,6 +193,10 @@ def request_with_retry(
             continue
 
         STATS.record_response(host, resp.status_code, resp.headers)
+        if resp.headers.get("cf-mitigated", "").strip().lower() == "challenge":
+            raise BotChallenge(
+                f"bot challenge {resp.status_code}", request=resp.request, response=resp
+            )
         # retry on transient server / rate-limit statuses
         if resp.status_code in (429, 500, 502, 503, 504):
             last_exc = httpx.HTTPStatusError(

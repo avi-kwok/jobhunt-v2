@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import random
 import time
+from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Callable, Iterator
@@ -69,6 +70,8 @@ class FetchError(str):
 
 
 def error_class_of(exc: BaseException) -> str:
+    if isinstance(exc, base.BotChallenge):
+        return "challenge"
     resp = getattr(exc, "response", None)
     status = getattr(resp, "status_code", None)
     return f"HTTP {status}" if status else type(exc).__name__
@@ -99,6 +102,7 @@ class ScanReport:
     companies: list[dict] = field(default_factory=list)  # name, host, seconds, jobs, error
     hosts: dict[str, dict[str, int]] = field(default_factory=dict)
     failures: dict[str, dict] = field(default_factory=dict)  # host -> first failed response
+    challenge_stopped: list[str] = field(default_factory=list)  # ATSes cut off after repeated bot challenges
 
     def to_dict(self) -> dict:
         slowest = sorted(self.companies, key=lambda c: c["seconds"], reverse=True)[:TOP_SLOWEST]
@@ -114,18 +118,21 @@ class ScanReport:
             "slowest_companies": slowest,
             "hosts": self.hosts,
             "failures": self.failures,
+            "challenge_stopped": self.challenge_stopped,
         }
 
 
 # Platforms whose companies each have their own host but may be rate-limited together (one
 # source IP): cap how many of their companies are fetched at once, across hosts. Eightfold
 # answered 429 on two tenants in one scan (2026-11-23); Workday 429'd ~55 tenants in one scan
-# (2026-12-01). Every ATS with several hosts needs an entry (tests/test_scheduler.py checks).
+# (2026-12-01) and now answers some tenants with a Cloudflare bot challenge, so it runs one
+# tenant at a time. Every ATS with several hosts needs an entry (tests/test_scheduler.py checks).
 # Any 429 on one host of a listed platform drops its cap to 1 for the rest of the scan.
 ATS_CONCURRENCY = {
     "eightfold": 3,
+    "workday": 1,
     **{a: 2 for a in (
-        "workday", "oraclehcm", "icims", "phenom", "avature", "radancy", "successfactors",
+        "oraclehcm", "icims", "phenom", "avature", "radancy", "successfactors",
         "successfactors_sitemap", "jazzhr", "bamboohr", "pinpoint", "recruitee",
     )},
 }
@@ -168,6 +175,7 @@ def fetch_concurrently(
     hosts: dict[str, _Host] = {}
     ats_inflight: dict[str, int] = {}
     ats_hit: set[str] = set()  # capped platforms that saw a 429 this scan
+    recent: dict[str, deque] = {}  # ATS -> challenge flag of its last `challenge_window` finished companies
     pending = list(enumerate(companies))
     running: dict = {}
 
@@ -202,6 +210,10 @@ def fetch_concurrently(
                 report.deadline_hit = True
                 defer(pending)
                 pending = []
+            if report.challenge_stopped:
+                stopped = set(report.challenge_stopped)
+                defer([item for item in pending if (item[1].ats or "") in stopped])
+                pending = [item for item in pending if (item[1].ats or "") not in stopped]
             if any(st.tripped for st in hosts.values()):
                 keep = []
                 for item in pending:
@@ -254,4 +266,11 @@ def fetch_concurrently(
                     errs.append(FetchError(f"{company.name} ({company.ats}): {exc}"))
                     errs[-1].error_class = error_class_of(exc)
                 cls = getattr(errs[0], "error_class", "error") if errs else None
+                ats = company.ats or ""
+                window = recent.setdefault(ats, deque(maxlen=pol.challenge_window))
+                window.append(cls == "challenge")
+                if cls == "challenge":
+                    stats.caution(ats)
+                if sum(window) >= pol.challenge_stop_after and ats not in report.challenge_stopped:
+                    report.challenge_stopped.append(ats)
                 yield Outcome(idx, company, h, jobs, secs, errs, cls)

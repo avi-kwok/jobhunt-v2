@@ -358,8 +358,8 @@ def _wd(n):
 def test_workday_capped_across_tenant_hosts(conn):
     probe = Probe(sleep=0.05)
     run(conn, pol(max_workers=6), _wd(8), probe)
-    assert scheduler.ATS_CONCURRENCY["workday"] == 2
-    assert probe.max_all == 2 and len(probe.max) == 8  # eight hosts, never more than two at once
+    assert scheduler.ATS_CONCURRENCY["workday"] == 1
+    assert probe.max_all == 1 and len(probe.max) == 8  # eight hosts, one tenant at a time
 
 
 def test_429_on_one_workday_host_drops_the_platform_cap_to_one(conn):

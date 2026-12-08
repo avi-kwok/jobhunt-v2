@@ -18,7 +18,16 @@ board; we narrow server-side first, two ways:
    why each param gets its own search. This returns every intern posting on the
    board — SWE and PM roles alike — in one or two short queries.
 
-2. **Phrase searches (fallback).** If no intern facet exists, or the company sets
+2. **Whole board (boards of up to 1000 postings without an intern facet).** The discovery request also
+   returns ``total`` and the first 20 postings. When there is no intern facet, the
+   company keeps the default query plan (no ``workday_search_terms``, ``workday_facets``
+   not false), ``total`` is at most ``SMALL_BOARD_MAX`` and every posting on that page
+   carries ``postedOn``, we list the whole board (discovery page plus the following
+   pages) instead of running 11 phrase searches. Postings older than
+   ``WHOLE_BOARD_MAX_POSTED_DAYS`` get a date-only ``posted_at`` so they are stored as
+   stale and never alert.
+
+3. **Phrase searches (fallback).** If neither applies, or the company sets
    ``workday_facets: false`` in companies.resolved.yaml (escape hatch for boards
    whose facet is incomplete), we run the ``SEARCH_TERMS`` role × internship
    phrase searches and union them. ``searchText`` uses AND semantics over
@@ -26,6 +35,14 @@ board; we narrow server-side first, two ways:
    both — a few hundred at most, under the page cap. Because the title-prefilter
    downstream requires a role term AND an internship term, these queries form a
    superset of anything that could pass the filter.
+
+Every search also stops at the first page that repeats postings already seen: when a
+search has exactly 20 results Workday ignores ``offset`` and serves the same page again.
+
+Requests are paced (``REQUEST_GAP``, one search at a time). A Cloudflare bot challenge
+(``BotChallenge``) is never retried: it propagates out of ``fetch`` at once, with no cooldown,
+no sequential re-run and no myworkdaysite.com fallback. The postings fetched before it are
+kept on the exception (``partial``) so the scan can still use them.
 
 Companies with ``workday_extra_sites`` repeat all of the above for each extra site on
 the same tenant/wd (job URLs built from that site) and union the results by uid.
@@ -37,15 +54,18 @@ a sequential retry, and ``MAX_PAGES`` caps every individual search.
 from __future__ import annotations
 
 import json
+import random
 import re
 import sys
 import time
+from datetime import datetime, time as dtime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 
 from ..models import CompanyConfig, Job
-from .base import Adapter, html_to_text, make_client, register, request_with_retry
+from . import base
+from .base import BotChallenge, Adapter, html_to_text, make_client, register, request_with_retry
 
 JOBS_URL = "https://{tenant}.{wd}.myworkdayjobs.com/wday/cxs/{tenant}/{site}/jobs"
 JOB_BASE = "https://{tenant}.{wd}.myworkdayjobs.com/{site}"
@@ -109,7 +129,16 @@ _LOCATION_FACET_RE = re.compile(
     re.IGNORECASE,
 )
 
-SEARCH_CONCURRENCY = 2  # run this many per-board searches at once; low by design so we stay a polite, low-burst client and never trip a host's rate limit
+SEARCH_CONCURRENCY = 1  # per-board searches run one at a time: Workday's bot protection flags bursts from one IP
+# Jittered pause before every Workday request, in seconds; doubled while the scan has seen a
+# bot challenge on Workday (base.STATS.in_caution).
+REQUEST_GAP = (0.5, 1.0)
+# A board without an intern facet is listed whole when it has at most this many postings.
+# Measured on live boards: the 11 phrase searches each return nearly the whole board on large boards without an intern facet (109 requests for a 495-job board), so one whole listing (total/20 requests) is cheaper; MAX_PAGES x PAGE_LIMIT can list 1000.
+SMALL_BOARD_MAX = 1000
+# Whole-board postings older than this are marked stale (see posted_days / _to_job).
+# It must exceed the longest expected scan outage, or postings published during an outage would be stored as stale on first sight.
+WHOLE_BOARD_MAX_POSTED_DAYS = 14
 
 _RATE_LIMIT_COOLDOWN = 5.0
 _NON_JSON_RETRIES = 1  # extra attempts when a 200 response body is not JSON
@@ -118,6 +147,30 @@ _HEADERS = {"Content-Type": "application/json", "Accept": "application/json"}
 
 # One search = (searchText, appliedFacets).
 Query = tuple[str, dict[str, list[str]]]
+
+_POSTED_RE = re.compile(r"^posted\s+(?:(today)|(yesterday)|(\d+)(\+)?\s+days?\s+ago)$", re.IGNORECASE)
+
+
+def posted_days(text: str | None) -> int | None:
+    """Age in days from a Workday ``postedOn`` text, or None when it is not one of the known forms.
+
+    "Posted Today" -> 0, "Posted Yesterday" -> 1, "Posted N Days Ago" -> N, "Posted 30+ Days
+    Ago" -> 31 (the real age is unknown but over 30).
+    """
+    m = _POSTED_RE.match((text or "").strip())
+    if not m:
+        return None
+    if m[1]:
+        return 0
+    if m[2]:
+        return 1
+    return int(m[3]) + (1 if m[4] else 0)
+
+
+def _pace() -> None:
+    """Sleep a jittered REQUEST_GAP (doubled while Workday is in caution) before a request."""
+    gap = random.uniform(*REQUEST_GAP)
+    time.sleep(gap * 2 if base.STATS.in_caution("workday") else gap)
 
 
 def find_intern_facets(facets: list[dict] | None) -> dict[str, list[str]]:
@@ -152,6 +205,21 @@ def find_intern_facets(facets: list[dict] | None) -> dict[str, list[str]]:
     return found
 
 
+def _whole_board(payload: dict) -> bool:
+    """True when a discovery payload describes a small board we can list whole.
+
+    ``total`` is an int in 1..SMALL_BOARD_MAX and every posting on the page carries a
+    non-empty ``postedOn`` (so the stale guard can read each one's age).
+    """
+    total = payload.get("total")
+    postings = payload.get("jobPostings") or []
+    return (
+        isinstance(total, int) and not isinstance(total, bool) and 0 < total <= SMALL_BOARD_MAX
+        and bool(postings)
+        and all(isinstance(p, dict) and str(p.get("postedOn") or "").strip() for p in postings)
+    )
+
+
 class FallbackBudgetExceeded(httpx.TimeoutException):
     """The myworkdaysite.com fallback for one site ran past ALT_BUDGET_SECONDS."""
 
@@ -176,8 +244,8 @@ class WorkdayAdapter(Adapter):
         try:
             return self._fetch_sites(company, sites, workers=SEARCH_CONCURRENCY)
         except httpx.HTTPStatusError as exc:
-            if exc.response is None or exc.response.status_code != 429:
-                raise
+            if isinstance(exc, BotChallenge) or exc.response is None or exc.response.status_code != 429:
+                raise  # a bot challenge is not a rate limit: any further request only adds to the block
             # request_with_retry exhausted its 429 retries: the board is rate-limiting.
             # Cool off, then retry the whole board sequentially (gentler burst).
             time.sleep(_RATE_LIMIT_COOLDOWN)
@@ -192,7 +260,8 @@ class WorkdayAdapter(Adapter):
 
         A failing extra site is logged and skipped so it never costs the primary site's
         jobs; the error is raised only when every site failed. A 429 always propagates so
-        fetch() can retry all sites sequentially.
+        fetch() can retry all sites sequentially. A bot challenge propagates at once, carrying
+        the jobs of the sites fetched so far in ``partial``.
         """
         seen: set[str] = set()
         jobs: list[Job] = []
@@ -201,6 +270,9 @@ class WorkdayAdapter(Adapter):
         for i, site in enumerate(sites):
             try:
                 site_jobs = self._fetch_site(company, site, workers)
+            except BotChallenge as exc:
+                exc.partial = [*jobs, *exc.partial]
+                raise  # never try the other sites of a tenant that is challenging us
             except (httpx.HTTPError, ValueError) as exc:
                 if i == 0:
                     primary_error = exc
@@ -229,6 +301,8 @@ class WorkdayAdapter(Adapter):
         fmt = dict(tenant=company.tenant, wd=company.wd, site=site)
         try:
             return self._fetch_board(JOBS_URL.format(**fmt), JOB_BASE.format(**fmt), company, workers)
+        except BotChallenge:
+            raise  # no myworkdaysite.com fallback for a bot challenge
         except httpx.HTTPStatusError as exc:
             if exc.response is None or exc.response.status_code not in _ORIGIN_DOWN:
                 raise
@@ -252,25 +326,29 @@ class WorkdayAdapter(Adapter):
         finally:
             self._budget_end = None
 
-    def plan_queries(self, url: str, company: CompanyConfig) -> list[Query]:
-        """Decide which searches to run for this board.
+    def plan_queries(self, url: str, company: CompanyConfig) -> tuple[list[Query], dict | None]:
+        """Decide which searches to run for this board: (queries, whole-board discovery payload).
 
         Facet path: one discovery request (empty facets) to read the facet list,
-        then one empty-searchText search per intern-like facet parameter. Falls
-        back to the SEARCH_TERMS phrase searches when the board has no intern
-        facet or the company opts out with ``workday_facets: false``.
+        then one empty-searchText search per intern-like facet parameter. Without an
+        intern facet, a small board (see ``_whole_board``) is listed whole: the second
+        value is then the discovery payload (its first page is reused) and the queries
+        are the one empty search to page. Otherwise it falls back to the SEARCH_TERMS
+        phrase searches, also when the company opts out with ``workday_facets: false``.
         ``workday_search_terms`` replaces SEARCH_TERMS for that board, and
         ``workday_applied_facets`` is ANDed into every request (e.g. a CA/US
         locationCountry filter for a huge global board).
         """
         base = dict(company.workday_applied_facets or {})
         if company.workday_facets is not False:
-            facets = self._discover_facets(url, base)
-            applied = find_intern_facets(facets)
+            payload = self._discover(url, base)
+            applied = find_intern_facets(payload.get("facets") or [])
             if applied:
-                return [("", {**base, param: ids}) for param, ids in applied.items()]
+                return [("", {**base, param: ids}) for param, ids in applied.items()], None
+            if not company.workday_search_terms and _whole_board(payload):
+                return [("", base)], payload
         terms = company.workday_search_terms or SEARCH_TERMS
-        return [(term, dict(base)) for term in terms]
+        return [(term, dict(base)) for term in terms], None
 
     def _post_json(self, url: str, body: dict) -> dict:
         """POST and parse JSON, retrying once when Workday answers 200 with a non-JSON body.
@@ -284,6 +362,7 @@ class WorkdayAdapter(Adapter):
                 raise FallbackBudgetExceeded(
                     f"myworkdaysite.com fallback exceeded {ALT_BUDGET_SECONDS:.0f}s"
                 )
+            _pace()
             resp = request_with_retry(self.client, "POST", url, json=body, headers=_HEADERS)
             resp.raise_for_status()
             try:
@@ -294,14 +373,18 @@ class WorkdayAdapter(Adapter):
                 time.sleep(_NON_JSON_RETRY_DELAY)
         raise AssertionError("unreachable")
 
-    def _discover_facets(self, url: str, applied: dict[str, list[str]] | None = None) -> list[dict]:
+    def _discover(self, url: str, applied: dict[str, list[str]] | None = None) -> dict:
+        """The unfiltered first page: ``facets``, ``total`` and the first 20 ``jobPostings``."""
         body = {"appliedFacets": applied or {}, "limit": PAGE_LIMIT, "offset": 0, "searchText": ""}
-        return self._post_json(url, body).get("facets") or []
+        return self._post_json(url, body)
 
     def _fetch_board(
         self, url: str, job_base: str, company: CompanyConfig, workers: int
     ) -> list[Job]:
-        queries = self.plan_queries(url, company)
+        queries, whole = self.plan_queries(url, company)
+        if whole is not None:
+            (_, facets), = queries
+            return self._search(url, job_base, company, "", facets, first=whole)
         return self._run_queries(url, job_base, company, queries, workers=workers)
 
     def _run_queries(
@@ -319,10 +402,13 @@ class WorkdayAdapter(Adapter):
         searches sequentially; higher values run up to ``workers`` at once.
         """
         if workers <= 1 or len(queries) <= 1:
-            per_query = [
-                self._search(url, job_base, company, text, facets)
-                for text, facets in queries
-            ]
+            per_query = []
+            for text, facets in queries:
+                try:
+                    per_query.append(self._search(url, job_base, company, text, facets))
+                except BotChallenge as exc:
+                    exc.partial = [*(j for q in per_query for j in q), *exc.partial]
+                    raise
         else:
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 futures = [
@@ -348,44 +434,72 @@ class WorkdayAdapter(Adapter):
         company: CompanyConfig,
         term: str,
         facets: dict[str, list[str]] | None = None,
+        first: dict | None = None,
     ) -> list[Job]:
         """Paginate one search (searchText and/or appliedFacets) to exhaustion.
 
         Multi-word queries return an unreliable ``total`` (often 0), so we page
-        until a short/empty page rather than trusting the count.
+        until a short/empty page rather than trusting the count. A page that adds no
+        externalPath we have not seen also ends the search: with exactly 20 results
+        Workday ignores ``offset`` and returns the same page forever.
+
+        ``first`` is a whole-board discovery payload: its page is offset 0 (no request), its
+        ``total`` ends the search, and postings get the stale guard (see ``_to_job``).
         """
         jobs: list[Job] = []
+        seen: set[str] = set()
         offset = 0
+        total = first.get("total") if first is not None else None
         for _ in range(MAX_PAGES):
-            body = {
-                "appliedFacets": facets or {},
-                "limit": PAGE_LIMIT,
-                "offset": offset,
-                "searchText": term,
-            }
-            payload = self._post_json(url, body)
+            if first is not None and offset == 0:
+                payload = first
+            else:
+                body = {
+                    "appliedFacets": facets or {},
+                    "limit": PAGE_LIMIT,
+                    "offset": offset,
+                    "searchText": term,
+                }
+                try:
+                    payload = self._post_json(url, body)
+                except BotChallenge as exc:
+                    exc.partial = [*jobs, *exc.partial]
+                    raise
 
             postings = payload.get("jobPostings", [])
             if not postings:
                 break
+            new = [p for p in postings if not p.get("externalPath") or p["externalPath"] not in seen]
+            if not new:  # repeated page
+                break
+            seen.update(p["externalPath"] for p in new if p.get("externalPath"))
 
-            for p in postings:
-                jobs.append(self._to_job(p, job_base, company))
+            for p in new:
+                jobs.append(self._to_job(p, job_base, company, whole_board=first is not None))
 
             offset += PAGE_LIMIT
             if len(postings) < PAGE_LIMIT:  # last (short) page — stop
+                break
+            if total is not None and len(jobs) >= total:
                 break
 
         return jobs
 
     @staticmethod
-    def _to_job(p: dict, job_base: str, company: CompanyConfig) -> Job:
+    def _to_job(p: dict, job_base: str, company: CompanyConfig, whole_board: bool = False) -> Job:
         external_path = p.get("externalPath", "")
         full_url = job_base + external_path if external_path else job_base
         bullets = p.get("bulletFields") or []
         # bulletFields often carries the req id; use it as the stable id.
         external_id = str(bullets[0]) if bullets else external_path
         description = " | ".join(str(b) for b in bullets) or None
+        posted_at = None  # the list endpoint only gives a relative string…
+        days = posted_days(p.get("postedOn")) if whole_board else None
+        if days is not None and days > WHOLE_BOARD_MAX_POSTED_DAYS:
+            # A board's first whole listing surfaces old postings the term searches never
+            # fetched: a date-only posted_at lets the freshness gate store them as stale.
+            today = datetime.now(timezone.utc).date()
+            posted_at = datetime.combine(today - timedelta(days=days), dtime.min, timezone.utc)
         return Job(
             source="workday",
             company=company.name,
@@ -394,7 +508,7 @@ class WorkdayAdapter(Adapter):
             location=p.get("locationsText"),
             url=full_url,
             description=description,
-            posted_at=None,  # the list endpoint only gives a relative string…
+            posted_at=posted_at,
             posted_note=p.get("postedOn"),  # …so keep it for display ("Posted Today")
         )
 
@@ -434,6 +548,7 @@ def resolve_locations(job_url: str | None, client: httpx.Client | None = None) -
     own = client is None
     client = client or make_client()
     try:
+        _pace()
         resp = request_with_retry(client, "GET", url, headers=_HEADERS)
         resp.raise_for_status()
         info = resp.json().get("jobPostingInfo") or {}
@@ -458,6 +573,7 @@ def fetch_description(job_url: str | None, client: httpx.Client | None = None) -
     own = client is None
     client = client or make_client()
     try:
+        _pace()
         resp = request_with_retry(client, "GET", url, headers=_HEADERS)
         resp.raise_for_status()
         info = resp.json().get("jobPostingInfo") or {}

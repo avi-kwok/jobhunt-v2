@@ -596,14 +596,14 @@ def test_workday_429_during_facet_discovery_retries_sequentially(monkeypatch):
             raise httpx.HTTPStatusError(
                 "429", request=httpx.Request("POST", url), response=httpx.Response(429)
             )
-        return _FACETS
+        return {"facets": _FACETS}
 
     def fake_run(self, url, job_base, company, queries, workers):
         calls["workers"].append(workers)
         assert queries == [("", {"workerSubType": ["intern-ft", "coop-ft"]})]
         return []
 
-    monkeypatch.setattr(WorkdayAdapter, "_discover_facets", flaky_discover)
+    monkeypatch.setattr(WorkdayAdapter, "_discover", flaky_discover)
     monkeypatch.setattr(WorkdayAdapter, "_run_queries", fake_run)
     WorkdayAdapter(client=httpx.Client()).fetch(
         CompanyConfig(name="Acme", ats="workday", tenant="acme", wd="wd5", site="careers")

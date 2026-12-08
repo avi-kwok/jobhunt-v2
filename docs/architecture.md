@@ -32,8 +32,22 @@ operations: `docs/RUNBOOK.md`. History: `docs/v2-phase0.md`.
    Workday companies may list `workday_extra_sites` (same tenant/wd, e.g. RBC `rbcglobal1`,
    Sun Life/BMO `Campus`, CIBC `search`, Manulife `MFCJH_adminJobs`): each site is fetched with
    its own query plan and job URLs and results are unioned by uid. A failing extra site is
-   skipped; a failing primary site fails the company (so the scan reports it). A 429 still
-   triggers the sequential retry. When a `myworkdayjobs.com` pod answers a Cloudflare origin
+   skipped; a failing primary site fails the company (so the scan reports it). A real 429 still
+   triggers the sequential retry (searches already run one at a time, with a jittered
+   0.5-1.0 s gap before every request, doubled once a bot challenge was seen in the scan).
+   Query plan per board: the intern facet if there is one; otherwise, for a board with at
+   most 1000 postings whose discovery page carries `postedOn` on every posting (and no
+   `workday_facets: false` / `workday_search_terms`), the whole board is listed from that
+   same discovery request plus follow-up pages, and postings older than 14 days are stored as
+   stale (date-only `posted_at`), because a first whole listing surfaces old postings the term
+   searches never fetched; otherwise the term searches. Every search stops at the first page
+   that repeats postings (Workday ignores `offset` when a search has exactly 20 results).
+   A Cloudflare bot challenge (`cf-mitigated: challenge`, usually HTTP 429 with an HTML body) is
+   not a rate limit and is never retried: it fails the company at once, with no cooldown, no
+   sequential re-run and no myworkdaysite.com fallback. The postings fetched before it are kept
+   (stored only for a board already known, so a cut-off listing is never a silent first scan). The scan then stops detail requests
+   (location resolution, LLM descriptions) for Workday, and when `politeness.challenge_stop_after`
+   (8) of the last `politeness.challenge_window` (10) finished companies of one ATS were challenged, it defers the rest of it. When a `myworkdayjobs.com` pod answers a Cloudflare origin
    error (520-530), or a 200 whose body is still not JSON after one retry (empty, HTML or
    truncated), the adapter retries the site on Workday's alternate domain
    `{wd}.myworkdaysite.com` (same cxs API; job links become `/recruiting/{tenant}/{site}/job/...`).

@@ -53,6 +53,16 @@ CRON_STALE_MINUTES = 90
 HALTED_PATH = LOGS_DIR / "halted_companies.json"
 HALT_AUTO_RESUME = timedelta(hours=1)
 HALT_TEXT = f"{int(HALT_AUTO_RESUME.total_seconds() // 3600)} h"  # shown in every halt message
+# A company whose fetch ended in a Cloudflare bot challenge is halted for a flat cool-off: a challenge
+# says nothing about the next attempt, so it does not grow. It is shorter than the hourly Workday scan
+# on purpose, so a challenged company is tried again on the next scan (`since` is stamped at the end
+# of the scan). Strikes (consecutive challenged scans) are still counted in CHALLENGE_STRIKES_PATH
+# ({company: n}; a fetch with no error removes the entry): they are shown, they do not change the cool-off.
+CHALLENGE_COOLOFF = timedelta(minutes=30)
+CHALLENGE_STRIKES_PATH = LOGS_DIR / "challenge_strikes.json"
+# ATSes stopped by repeated bot challenges: {ats: ts}. The next scan polls only half of each
+# listed ATS and clears the entry.
+CHALLENGE_CAUTION_PATH = LOGS_DIR / "challenge_caution.json"
 # Last early-warning ping per host: a host answering 429 that we still got through
 # (retries worked) pings #jobhunt-admin at most once per RATE_WARN_COOLDOWN.
 RATE_WARN_PATH = LOGS_DIR / "rate_warnings.json"
@@ -285,14 +295,42 @@ def scan(
         for n in expired:
             del halted[n]
         _write_json(HALTED_PATH, halted)
-        console.print(f"[green]Halt expired after {HALT_TEXT}, polling again: {escape(', '.join(expired))}[/]")
+        console.print(f"[green]Halt expired, polling again: {escape(', '.join(expired))}[/]")
     held = [c.name for c in resolved if c.name in halted]
     if held:
         resolved = [c for c in resolved if c.name not in halted]
-        console.print(
-            f"[yellow]Rate-limit halt: skipping {', '.join(held)}. "
-            f"They resume automatically {HALT_TEXT} after the halt, or run `jobhunt halted resume NAME`.[/]"
-        )
+        by_kind: dict[str, list[str]] = {"manual": [], "challenge": [], "429": []}
+        for n in held:
+            by_kind[_halt_kind(halted[n])].append(n)
+        if by_kind["manual"]:
+            console.print(
+                f"[yellow]Paused by hand, skipping: {escape(', '.join(by_kind['manual']))}. "
+                "`jobhunt halted resume NAME` to resume.[/]"
+            )
+        if by_kind["challenge"]:
+            console.print(
+                f"[yellow]Bot-challenge cool-off, skipping: {escape(', '.join(by_kind['challenge']))}. "
+                "Each resumes by itself when its cool-off ends (`jobhunt halted list` shows when), "
+                "or run `jobhunt halted resume NAME`.[/]"
+            )
+        if by_kind["429"]:
+            console.print(
+                f"[yellow]Rate-limit halt: skipping {escape(', '.join(by_kind['429']))}. "
+                f"They resume automatically {HALT_TEXT} after the halt, or run `jobhunt halted resume NAME`.[/]"
+            )
+    if not seed:
+        for ats in _read_json(CHALLENGE_CAUTION_PATH):
+            members = [c for c in resolved if c.ats == ats]
+            if not members:
+                continue
+            keep = {id(c) for c in members[: (len(members) + 1) // 2]}
+            resolved = [c for c in resolved if c.ats != ats or id(c) in keep]
+            console.print(
+                f"[yellow]Bot-challenge caution: {ats} was stopped last scan, so only "
+                f"{len(keep)} of {len(members)} {ats} companies are scanned this time.[/]"
+            )
+        if _read_json(CHALLENGE_CAUTION_PATH):
+            _write_json(CHALLENGE_CAUTION_PATH, {})
 
     # Cheap .env protections (perms, not git-tracked). No API key is needed.
     if not seed:
@@ -341,6 +379,7 @@ def scan(
         new_jobs = pipeline.ingest(
             cfg, conn, errors, resolved, report=report, deadline_seconds=deadline or None
         )
+        _challenge_followup(report, halted, cfg.politeness.challenge_window)
         _rate_limit_followup(report, resolved, halted)
         _empty_board_followup(report, conn)
         v2db.set_meta(conn, "last_scan_at", v2db.utcnow_iso())  # home page "Last checked"
@@ -1170,15 +1209,34 @@ def _admin_status(title: str, fields: list[tuple[str, str]], color: int) -> bool
         return False
 
 
-def _halt_expired(info: dict) -> bool:
-    """True when a halt is older than HALT_AUTO_RESUME; a missing/unparseable `since` counts as old."""
+def _halt_kind(info) -> str:
+    """'manual' (a `manual` key: paused by hand), 'challenge' (bot-challenge cool-off) or '429'."""
+    info = info if isinstance(info, dict) else {}
+    if "manual" in info:
+        return "manual"
+    return "challenge" if info.get("reason") == "challenge" else "429"
+
+
+def _halt_duration(info: dict) -> timedelta:
+    """How long after `since` this halt lasts: CHALLENGE_COOLOFF for a bot challenge, else HALT_AUTO_RESUME."""
+    if _halt_kind(info) == "challenge":
+        return CHALLENGE_COOLOFF
+    return HALT_AUTO_RESUME
+
+
+def _halt_since(info: dict) -> datetime | None:
     try:
         since = datetime.fromisoformat(str((info or {}).get("since", "")))
-        if since.tzinfo is None:
-            since = since.replace(tzinfo=timezone.utc)
-        return datetime.now(timezone.utc) - since >= HALT_AUTO_RESUME
     except ValueError:
-        return True
+        return None
+    return since if since.tzinfo else since.replace(tzinfo=timezone.utc)
+
+
+def _halt_expired(info: dict) -> bool:
+    """True when a halt is older than its duration (HALT_AUTO_RESUME, or the challenge cool-off);
+    a missing/unparseable `since` counts as old. A manual pause has `since` in the future, so it never expires."""
+    since = _halt_since(info)
+    return since is None or datetime.now(timezone.utc) - since >= _halt_duration(info)
 
 
 def _append_rate_history(entry: dict) -> None:
@@ -1190,6 +1248,52 @@ def _append_rate_history(entry: dict) -> None:
         RATE_HISTORY_PATH.write_text("\n".join(lines) + "\n")
     except OSError as exc:  # best-effort, like the other state files
         console.print(f"[red]Could not save {RATE_HISTORY_PATH}:[/] {escape(str(exc))}")
+
+
+def _ordinal(n: int) -> str:
+    return f"{n}{'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
+
+
+def _challenge_followup(report: scheduler.ScanReport, halted: dict, window: int = 10) -> None:
+    """Halt each company whose fetch ended in a bot challenge (CHALLENGE_COOLOFF) and count its strikes;
+    clear the strikes of companies that fetched cleanly; remember an ATS stopped this scan for the next
+    one (CHALLENGE_CAUTION_PATH). Single challenges stay in the console and scan history: the red admin
+    ping goes out only when a wave stopped an ATS."""
+    now = datetime.now(timezone.utc)
+    strikes = _read_json(CHALLENGE_STRIKES_PATH)
+    old = json.dumps(strikes, sort_keys=True)
+    for c in report.companies:
+        if not c.get("error"):
+            strikes.pop(c["name"], None)
+    hit = [c for c in report.companies if c.get("error") == "challenge"]
+    rows: list[str] = []
+    for c in hit:
+        n = int(strikes.get(c["name"]) or 0) + 1
+        strikes[c["name"]] = n
+        halted[c["name"]] = {"since": now.isoformat(), "host": c["host"], "reason": "challenge", "strikes": n}
+        rows.append(f"{c['name']} ({_ordinal(n)} scan in a row)")
+    if json.dumps(strikes, sort_keys=True) != old:
+        _write_json(CHALLENGE_STRIKES_PATH, strikes)
+    if report.challenge_stopped:
+        _write_json(CHALLENGE_CAUTION_PATH, {a: now.isoformat() for a in report.challenge_stopped})
+    if not hit:
+        return
+    _write_json(HALTED_PATH, halted)
+    console.print(f"[yellow]Bot challenge, halted: {escape(', '.join(c['name'] for c in hit))}[/]")
+    if not report.challenge_stopped:
+        return
+    what = ("No retries were sent. Postings fetched before the challenge were kept. Each company is "
+            "tried again on the next scan, or run `jobhunt halted resume NAME`.")
+    for ats in report.challenge_stopped:
+        last = [c for c in report.companies if c.get("ats") == ats][-window:]
+        k = sum(1 for c in last if c.get("error") == "challenge")
+        what += f" {ats} was stopped for this scan: {k} of the last {len(last)} tenants were challenged."
+    n = len(hit)
+    _admin_status(f"🛑 Bot challenge: {n} compan{'y' if n == 1 else 'ies'}", [
+        ("Companies", ", ".join(rows)[:1024]),
+        ("Hosts", ", ".join(sorted({c["host"] for c in hit}))[:1024]),
+        ("What happens", what[:1024]),
+    ], 0xE74C3C)
 
 
 def _rate_limit_followup(report: scheduler.ScanReport, companies: list, halted: dict) -> None:
@@ -1219,7 +1323,10 @@ def _rate_limit_followup(report: scheduler.ScanReport, companies: list, halted: 
         _write_json(RATE_LAST_429_PATH, now_429)
     sent = False
     # a scan that halted companies sends only the red ping; it supersedes the yellow warnings
+    challenged = {c["host"] for c in report.companies if c.get("error") == "challenge"}
     for host, n429 in ([] if failed else sorted(now_429.items())):
+        if host in challenged:  # the bot-challenge ping covers it, not a rate-limit warning
+            continue
         names = [c.name for c in companies if scheduler.host_key(c) == host and c.name not in failed]
         if not names or (n429 < RATE_WARN_MIN_429 and host not in last):
             continue
@@ -1292,16 +1399,24 @@ app.add_typer(halted_app, name="halted")
 
 @halted_app.command("list")
 def halted_list() -> None:
-    """Companies scans skip after a fetch failed on HTTP 429 (auto-resume 1 h after the halt)."""
+    """Companies scans skip: paused by hand, bot-challenge cool-off, or rate limit (HTTP 429)."""
     halted = _read_json(HALTED_PATH)
     if not halted:
         console.print("No halted companies.")
         return
     table = Table(title="Halted companies")
-    for col in ("Company", "Host", "Since (UTC)"):
+    for col in ("Company", "Host", "Since (UTC)", "Reason", "Resumes (UTC)"):
         table.add_column(col)
     for name, info in sorted(halted.items()):
-        table.add_row(escape(name), str(info.get("host", "")), str(info.get("since", ""))[:16])
+        kind = _halt_kind(info)
+        since = _halt_since(info)
+        if kind == "manual":
+            reason, resumes = "manual", "when resumed by hand"
+        else:
+            reason = f"challenge strike {info.get('strikes', 1)}" if kind == "challenge" else "rate limit"
+            resumes = (since + _halt_duration(info)).isoformat()[:16] if since else "next scan"
+        table.add_row(escape(name), str(info.get("host", "")), str(info.get("since", ""))[:16],
+                      reason, resumes)
     console.print(table)
 
 

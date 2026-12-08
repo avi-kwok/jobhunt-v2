@@ -160,6 +160,10 @@ class PolitenessConfig(BaseModel):
     scan_deadline_seconds: float = 1500.0
     # consecutive 429/403 answers from one host that trip its breaker (rest of its companies deferred)
     breaker_threshold: int = 3
+    # when this many of the last `challenge_window` finished companies of one ATS ended in a
+    # Cloudflare bot challenge, the rest of that ATS is deferred and the next scan polls only half of it
+    challenge_window: int = 10
+    challenge_stop_after: int = 8
 
 
 # Imported here (not at top) to avoid a cycle: budget.py has no model deps.

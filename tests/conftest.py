@@ -35,6 +35,14 @@ def _env(monkeypatch, secret_key, tmp_path):
     monkeypatch.setattr(cli, "EMPTY_BOARDS_PATH", tmp_path / "empty_boards.json")
     monkeypatch.setattr(cli, "SCAN_HISTORY_PATH", tmp_path / "scan_history.jsonl")
     monkeypatch.setattr(cli, "HEALTH_WARN_PATH", tmp_path / "health_warnings.json")
+    monkeypatch.setattr(cli, "CHALLENGE_STRIKES_PATH", tmp_path / "challenge_strikes.json")
+    monkeypatch.setattr(cli, "CHALLENGE_CAUTION_PATH", tmp_path / "challenge_caution.json")
+    from jobhunt.adapters import workday
+
+    monkeypatch.setattr(workday, "REQUEST_GAP", (0.0, 0.0))  # tests never wait between requests
+    from jobhunt.adapters import base
+
+    base.begin_scan()  # no bot-challenge caution carried over from an earlier test
 
 
 @pytest.fixture(

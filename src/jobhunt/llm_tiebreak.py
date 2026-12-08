@@ -207,8 +207,11 @@ def parse_verdict(resp) -> Verdict | None:
 def _workday_description(job: Job) -> str | None:
     if job.source != "workday":
         return None
-    from .adapters.workday import fetch_description  # lazy: keeps imports light
+    from .adapters import base  # lazy: keeps imports light
+    from .adapters.workday import fetch_description
 
+    if base.STATS.in_caution("workday"):  # bot challenge this scan: no more detail requests
+        return None
     return fetch_description(job.url)
 
 
