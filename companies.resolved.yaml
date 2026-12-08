@@ -63,10 +63,6 @@ companies:
   priority: 1
   ats: greenhouse
   slug: coinbase
-- name: Confluent
-  priority: 1
-  ats: ashby
-  slug: confluent
 - name: Databricks
   priority: 1
   ats: greenhouse
@@ -1262,10 +1258,6 @@ companies:
   priority: 4
   ats: icims
   host: careers.ice.com
-- name: Mogo
-  priority: 4
-  ats: jazzhr
-  slug: mogo
 # verified live: board is genuinely empty ("There are no open positions at this time.")
 - name: Symend
   priority: 4
@@ -1661,10 +1653,6 @@ companies:
   priority: 2
   ats: workable
   slug: huggingface
-- name: xAI
-  priority: 2
-  ats: greenhouse
-  slug: xai
 - name: Mistral AI
   priority: 2
   ats: ashby
@@ -2130,10 +2118,6 @@ companies:
   tenant: ag
   wd: wd3
   site: Airbus
-- name: Grass Valley
-  priority: 4
-  ats: jazzhr
-  slug: grassvalley
 - name: Calix
   priority: 4
   ats: workday
@@ -2350,9 +2334,3 @@ companies:
   priority: 1
   ats: ashby
   slug: Superhuman Platform Inc
-- name: ServiceNow
-  added: 2026-11-22
-  priority: 4
-  ats: smartrecruiters_careers
-  host: careers.smartrecruiters.com
-  slug: ServiceNow

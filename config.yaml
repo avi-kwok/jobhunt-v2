@@ -402,6 +402,7 @@ companies:
   - name: Coinbase
   - name: Comcast
   - name: Confluent
+    covered_by: IBM
   - name: Corpay
   - name: Coupang
   - name: CPKC

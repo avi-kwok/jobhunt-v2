@@ -12,6 +12,7 @@ valid result; a page with neither marker raises, so a redesign / challenge page 
 from __future__ import annotations
 
 import re
+import sys
 from html.parser import HTMLParser
 
 from ..models import CompanyConfig, Job
@@ -20,6 +21,7 @@ from .base import Adapter, register, request_with_retry
 ID_RE = re.compile(r"/apply/([^/?#]+)")
 # Structural markers of a real JazzHR board page (rows, or the empty-board container/notice).
 _BOARD_RE = re.compile(r"list-group|job-board-list|jobs-list|no open positions", re.I)
+_INACTIVE_RE = re.compile(r"<title>[^<]*inactive career page", re.I)
 
 
 class _ListParser(HTMLParser):
@@ -77,6 +79,9 @@ class JazzHRAdapter(Adapter):
             headers={"Accept": "text/html"},
         )
         resp.raise_for_status()
+        if _INACTIVE_RE.search(resp.text):
+            print(f"[jazzhr] {company.name}: inactive career page, skipping", file=sys.stderr)
+            return []
         if not _BOARD_RE.search(resp.text):
             raise ValueError(f"{company.name}: jazzhr page has no job list container")
         p = _ListParser()

@@ -50,3 +50,18 @@ def test_challenge_page_raises():
     respx.get(URL).mock(return_value=httpx.Response(200, text="<html><body>Checking your browser</body></html>"))
     with pytest.raises(ValueError, match="container"):
         run()
+
+
+@respx.mock
+def test_inactive_page_returns_empty_and_warns(capsys):
+    html = "<html><head><title>JazzHR - Inactive Career Page</title></head><body>This account is no longer active.</body></html>"
+    respx.get(URL).mock(return_value=httpx.Response(200, text=html))
+    assert run() == []
+    assert "inactive career page" in capsys.readouterr().err
+
+
+@respx.mock
+def test_other_title_without_container_still_raises():
+    respx.get(URL).mock(return_value=httpx.Response(200, text="<html><head><title>Just a moment</title></head></html>"))
+    with pytest.raises(ValueError, match="container"):
+        run()
