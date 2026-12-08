@@ -18,7 +18,7 @@ encrypted and never shown again.
 ## Architecture
 
 - Web: FastAPI on Vercel Hobby (`app.py`, `src/jobhunt/web/`); no cookies, no JavaScript.
-- Worker: cron on an Oracle Always Free VM runs `jobhunt scan` every 30 minutes (fetch company ATS boards, classify with deterministic rules, match, deliver).
+- Worker: cron on an Oracle Always Free VM runs `jobhunt scan` every 30 minutes, plus a separate hourly scan for Workday boards (fetch company ATS boards, classify with deterministic rules, match, deliver).
 - Database: one Supabase free Postgres shared by both; SQLite for local dev and tests.
 - Secrets: one `JOBHUNT_SECRET_KEY` encrypts webhooks (Fernet) and hashes them (HMAC).
 - Details: [docs/architecture.md](docs/architecture.md).

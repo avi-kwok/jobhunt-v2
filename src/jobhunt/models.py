@@ -164,6 +164,8 @@ class PolitenessConfig(BaseModel):
     # Cloudflare bot challenge, the rest of that ATS is deferred and the next scan polls only half of it
     challenge_window: int = 10
     challenge_stop_after: int = 8
+    # ATSes fetched by their own `jobhunt scan --ats NAME` process, not by a plain scan
+    separate_ats: list[str] = []
 
 
 # Imported here (not at top) to avoid a cycle: budget.py has no model deps.

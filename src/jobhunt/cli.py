@@ -40,13 +40,17 @@ console = Console(width=None if sys.stdout.isatty() else 400)
 # One resolved .env (cwd-based) shared with security.audit()/preflight().
 security.load_env()
 
-LOGS_DIR = Path("logs")
+# State folder; a separate-ATS lane scan (`scan --ats NAME`) runs with JOBHUNT_LOGS_DIR=logs/NAME.
+LOGS_DIR = Path(os.environ.get("JOBHUNT_LOGS_DIR") or "logs")
+# Set while a lane scan runs: every admin ping title then ends with " [NAME]".
+_LANE: str | None = None
 LAST_RUN_PATH = LOGS_DIR / "last_run.json"
 CRON_LOG_PATH = LOGS_DIR / "worker.log"
 # worker.log is appended on EVERY cron fire (incl. quiet-hour skips and flock skips: the
 # shell opens the redirect before running the command), so a stale
 # mtime is the reliable "the box/scheduler is dead" signal.
 CRON_STALE_MINUTES = 90
+LANE_STALE = timedelta(hours=3)  # a separate-ATS lane (hourly cron) with no scan for this long is degraded
 # Companies whose fetch failed on HTTP 429. Scans skip them until HALT_AUTO_RESUME has passed
 # or an admin runs `jobhunt halted resume NAME` (or `--all`). Other companies, same host
 # included, keep polling.
@@ -262,14 +266,36 @@ def scan(
     force: bool = typer.Option(
         False, "--force", help="Run even during the configured nightly quiet hours."
     ),
+    ats: str = typer.Option(
+        None, "--ats",
+        help="Scan only this ATS (one of politeness.separate_ats), with its own state folder: "
+        "JOBHUNT_LOGS_DIR=logs/NAME. A plain scan skips those ATSes.",
+    ),
     db_path: str = typer.Option(None, "--db", help=DB_HELP),
 ) -> None:
     """v2 pipeline: ingest -> classify -> match subscribers -> deliver.
 
     The only LLM use: ambiguous-only titles may get one Claude call each (criteria.llm_tiebreak,
     inert without an API key, hard caps per scan and per day; see llm_tiebreak.py)."""
+    global _LANE
     scan_t0 = time.monotonic()
     cfg = load_config()
+    separate = _separate_ats(cfg)
+    if ats is not None and ats not in separate:
+        console.print(f"[red]--ats {escape(ats)}: not in politeness.separate_ats ({', '.join(separate) or 'empty'}).[/]")
+        raise typer.Exit(2)
+    if ats is not None and LOGS_DIR.name != ats:
+        console.print(f"[red]Run it as `JOBHUNT_LOGS_DIR=logs/{escape(ats)} jobhunt scan --ats {escape(ats)}`: "
+                      f"state folder is {escape(str(LOGS_DIR))}.[/]")
+        raise typer.Exit(2)
+    _LANE = ats
+    if ats is not None:
+        cfg.companies = [c for c in cfg.companies if c.ats == ats]
+    elif separate:
+        left = {a: sum(1 for c in cfg.companies if c.ats == a) for a in separate}
+        cfg.companies = [c for c in cfg.companies if c.ats not in separate]
+        console.print("[dim]Left to their own scan: " + ", ".join(
+            f"{n} {a} (`scan --ats {a}`)" for a, n in left.items()) + ".[/]")
 
     # Nightly quiet window: scheduled runs self-skip (seed/--force bypass it).
     if not seed and not force and _in_quiet_hours(cfg.schedule):
@@ -369,6 +395,8 @@ def scan(
     deadline = pol.scan_deadline_seconds if pol else None
     if cfg.schedule and cfg.schedule.max_run_seconds > 0:
         deadline = min(deadline or 1e9, max(30.0, cfg.schedule.max_run_seconds - 120.0))
+    if ats is not None:
+        deadline = None  # own process and lock: the cron `timeout` is its only bound
     if deadline:
         deadline = max(0.0, deadline - (time.monotonic() - scan_t0))
     log = lambda msg: console.print(msg, markup=False, highlight=False)  # noqa: E731
@@ -479,6 +507,11 @@ def scan(
         console.print(f"\n[yellow]{len(errors)} company error(s):[/]")
         for e in errors:
             console.print(f"  [red]•[/] {escape(security.redact(e))}", markup=True)
+
+
+def _separate_ats(cfg) -> list[str]:
+    """ATSes fetched by their own `scan --ats NAME` process (politeness.separate_ats)."""
+    return list(getattr(getattr(cfg, "politeness", None), "separate_ats", None) or [])
 
 
 def _scan_history_followup(report, cfg, tiebreak, new_postings: int, eligible: int, totals: dict) -> None:
@@ -753,6 +786,11 @@ def run_doctor(live: bool = False) -> list[tuple[str, bool | str, str]]:
                 "companies.resolved.yaml missing or stale (run `git pull`)",
             )
         )
+        for lane in _separate_ats(loaded):
+            ts = _lane_last_scan(lane)
+            stale = ts is None or datetime.now(timezone.utc) - ts > LANE_STALE
+            checks.append((f"{lane} scan", "warn" if stale else True,
+                           f"last scan {_relative_time(ts)}" if ts else "no scan yet"))
     except Exception as exc:  # noqa: BLE001
         checks.append(("company endpoints", False, f"config not loadable: {type(exc).__name__}"))
 
@@ -800,7 +838,7 @@ def doctor(
     for col in ("Check", "Status", "Detail"):
         table.add_column(col)
     for name, ok, detail in checks:
-        table.add_row(name, "[green]PASS[/]" if ok else "[red]FAIL[/]", detail)
+        table.add_row(name, "[yellow]WARN[/]" if ok == "warn" else "[green]PASS[/]" if ok else "[red]FAIL[/]", detail)
     console.print(table)
     if not all(ok for _, ok, _ in checks):
         raise typer.Exit(1)
@@ -1202,7 +1240,7 @@ def _admin_status(title: str, fields: list[tuple[str, str]], color: int) -> bool
     """Best-effort status embed to #jobhunt-admin. False if unset/invalid or the post failed."""
     try:
         admin = webhooks.parse(os.environ.get("ADMIN_WEBHOOK_URL", ""))
-        DiscordNotifier(admin.url).send_status(title, fields, color)
+        DiscordNotifier(admin.url).send_status(f"{title} [{_LANE}]" if _LANE else title, fields, color)
         return True
     except Exception as exc:  # noqa: BLE001 - a warning must never break the scan
         console.print(f"[yellow]Admin ping not sent:[/] {escape(security.redact(str(exc)))}")
@@ -1397,10 +1435,27 @@ halted_app = typer.Typer(help=f"Companies halted after a rate limit; they auto-r
 app.add_typer(halted_app, name="halted")
 
 
+def _lane_hint(verb: str, name: str | None = None) -> None:
+    """Point at the state folder of a separate-ATS lane (from the main folder, or for NAME's ATS)."""
+    try:
+        cfg = load_config()
+        lanes = _separate_ats(cfg)
+        if name is not None:
+            ats = next((c.ats for c in cfg.companies if c.name == name), None)
+            lanes = [ats] if ats in lanes else []
+    except Exception:  # noqa: BLE001 - a hint must never break the command
+        return
+    for lane in lanes:
+        if LOGS_DIR.name != lane:
+            arg = f' "{name}"' if name else ""
+            console.print(f"[dim]{lane} state is kept apart: `JOBHUNT_LOGS_DIR=logs/{lane} jobhunt halted {verb}{arg}`.[/]")
+
+
 @halted_app.command("list")
 def halted_list() -> None:
     """Companies scans skip: paused by hand, bot-challenge cool-off, or rate limit (HTTP 429)."""
     halted = _read_json(HALTED_PATH)
+    _lane_hint("list")
     if not halted:
         console.print("No halted companies.")
         return
@@ -1469,6 +1524,7 @@ def halted_resume(
         raise typer.Exit(2)
     if halted.pop(name, None) is None:
         console.print(f"[red]{escape(name)} is not halted.[/]")
+        _lane_hint("resume", name)
         raise typer.Exit(1)
     _write_json(HALTED_PATH, halted)
     console.print(f"Resumed {escape(name)}; the next scan polls it again.")
@@ -1495,6 +1551,40 @@ def _coverage(hist: list[dict], halted: dict, now: datetime) -> tuple[int, int] 
     """health.coverage, minus the companies paused by hand (a deliberate pause is not degradation)."""
     cov = health.coverage(hist)
     return (cov[0], max(0, cov[1] - health.manual_pauses(halted, now)[0])) if cov else None
+
+
+def _lane_fields(lane: str, now: datetime, reasons: list[str]) -> list[tuple[str, str]]:
+    """Heartbeat fields for one separate-ATS lane, read from LOGS_DIR/lane; a stale or missing
+    scan, or low coverage, adds a degraded reason."""
+    d = LOGS_DIR / lane
+    ts = _lane_last_scan(lane)
+    halted_all = _read_json(d / HALTED_PATH.name)
+    hist = health.read_history(d / SCAN_HISTORY_PATH.name)
+    cov = _coverage(hist, halted_all, now)
+    last = hist[-1] if hist else {}
+    n_manual, manual_age = health.manual_pauses(halted_all, now)
+    halted = sorted(n for n, i in halted_all.items() if not (isinstance(i, dict) and "manual" in i))
+    if ts is None or now - ts > LANE_STALE:
+        reasons.append(f"{lane} scan stale")
+    if cov and cov[1] and cov[0] < health.COVERAGE_MIN * cov[1]:
+        reasons.append(f"{lane} coverage {cov[0]} of {cov[1]} companies")
+    scan = _relative_time(ts, now)
+    if ts is not None and last:
+        scan += f" · {last.get('companies_scanned', 0)} scanned / {last.get('companies_errored', 0)} errored"
+    return [
+        (f"{lane} last scan", scan),
+        (f"{lane} coverage", f"{cov[0]} of {cov[1]}" if cov else "n/a"),
+        (f"{lane} paused (manual)", f"{n_manual}, {manual_age if manual_age == 'open-ended' else 'oldest ' + manual_age}" if n_manual else "none"),
+        (f"{lane} halted", f"{len(halted)}: {', '.join(halted)}"[:1024] if halted else "none"),
+    ]
+
+
+def _lane_last_scan(lane: str) -> datetime | None:
+    """Completion time of the lane's last scan (its last_run.json), None if missing or unreadable."""
+    try:
+        return datetime.fromisoformat(_read_last_run(LOGS_DIR / lane / LAST_RUN_PATH.name)["ts"])
+    except (TypeError, KeyError, ValueError):
+        return None
 
 
 def _heartbeat_db_counts(db_path: str | None) -> dict:
@@ -1577,7 +1667,8 @@ def heartbeat(
 ) -> None:
     """Post a periodic liveness/status summary to Discord (silence = broken)."""
     cfg = load_config()
-    watchlist = len([c for c in cfg.companies if c.ats and c.ats != "simplify"])
+    lanes = _separate_ats(cfg)
+    watchlist = len([c for c in cfg.companies if c.ats and c.ats != "simplify" and c.ats not in lanes])
     counts = _heartbeat_db_counts(db_path)
 
     last_run = _read_last_run()
@@ -1621,6 +1712,9 @@ def heartbeat(
     reasons = []
     if cov and cov[1] and cov[0] < health.COVERAGE_MIN * cov[1]:
         reasons.append(f"coverage {cov[0]} of {cov[1]} companies")
+    lane_fields: list[tuple[str, str]] = []
+    for lane in lanes:
+        lane_fields += _lane_fields(lane, now, reasons)
     if (llm_err := health.llm_failing(hist)) is not None:
         reasons.append(f"LLM review failing ({llm_err})")
     if reasons and healthy:
@@ -1641,6 +1735,7 @@ def heartbeat(
         ("Rate limits (last scan)", rate_text),
         ("Halted (rate limited)", f"{len(halted)}: {', '.join(halted)}"[:1024] if halted else "none"),
         ("Paused (manual)", f"{n_manual}, {manual_age if manual_age == 'open-ended' else 'oldest ' + manual_age}" if n_manual else "none"),
+        *lane_fields,
         ("LLM review (24 h)", health.llm_24h(hist, now)),
         ("Last new posting", _last_new_postings(db_path, cfg, now)),
         ("LLM tie-break (today)", _llm_line(_llm_today(cfg))),

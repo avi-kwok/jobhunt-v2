@@ -230,8 +230,17 @@ from the PGDG apt repo (`PG_CLIENT_VERSION` overrides; its major must be >= the 
 | Job | Schedule (UTC) | Log |
 |---|---|---|
 | `flock -n logs/scan.lock timeout 1800 jobhunt scan` | every 30 min | `logs/worker.log` |
+| `JOBHUNT_LOGS_DIR=logs/workday flock -n logs/workday/scan.lock timeout 3300 jobhunt scan --ats workday` | hourly, minute 7 | `logs/workday/worker.log` |
 | `jobhunt heartbeat` | 16:00 daily | `logs/heartbeat.log` |
 | `deploy/v2/backup.sh` (`pg_dump -Fc`, keep 7 newest in `~/backups`) | 09:00 daily | `logs/backup.log` |
+
+Two scan processes run side by side. The 30-minute scan skips every ATS listed in
+`politeness.separate_ats` (Workday); the hourly `scan --ats workday` fetches only those, so Workday's slow, paced pass
+never delays other alerts (it has no scan deadline; its cron `timeout 3300` bounds it). Shared: the database (each delivery is claimed atomically per subscriber and posting) and
+the daily LLM budget file `logs/llm_usage.json`. Not shared: the state folder. `JOBHUNT_LOGS_DIR` sets it (default
+`logs`); the lane uses `logs/workday` for `last_run.json`, `scan_history.jsonl`, halts, strikes, caution and its own
+log, and `scan --ats NAME` refuses to run unless the folder is `logs/NAME`. The daily heartbeat (main process) reads
+the lane's folder and reports it beside the main scan.
 
 The worker connects through the Supabase **session pooler** (port 5432): the direct host can be
 IPv6-only, the shared pooler is IPv4. `jobhunt doctor` checks the three required env vars,

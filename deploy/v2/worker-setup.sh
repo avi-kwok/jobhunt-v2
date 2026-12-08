@@ -28,6 +28,7 @@ render_cron_block() {
   local home="$1"
   printf '%s\n' "$CRON_BEGIN"
   printf '%s\n' "*/30 * * * * cd $home && flock -n logs/scan.lock timeout 1800 .venv/bin/jobhunt scan >> logs/worker.log 2>&1"
+  printf '%s\n' "7 * * * * cd $home && mkdir -p logs/workday && JOBHUNT_LOGS_DIR=logs/workday flock -n logs/workday/scan.lock timeout 3300 .venv/bin/jobhunt scan --ats workday >> logs/workday/worker.log 2>&1"
   printf '%s\n' "0 16 * * * cd $home && .venv/bin/jobhunt heartbeat >> logs/heartbeat.log 2>&1"
   printf '%s\n' "0 9 * * * cd $home && bash deploy/v2/backup.sh >> logs/backup.log 2>&1"
   printf '%s\n' "*/10 * * * * cd $home && flock -n logs/updates.lock sh -c 'git fetch -q origin main && .venv/bin/jobhunt updates send --ref origin/main' >> logs/updates.log 2>&1"

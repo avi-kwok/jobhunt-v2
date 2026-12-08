@@ -206,6 +206,9 @@ politeness:
   # A steady per-tenant challenge rate (about a third of Workday tenants) must not stop the scan; a wave must.
   # challenge_stop_after: 8       # of the last challenge_window finished companies of one ATS challenged -> defer its rest; next scan polls half
   # challenge_window: 10
+  # These ATSes are skipped by a plain `jobhunt scan` and fetched only by `jobhunt scan --ats NAME`
+  # (own cron line, own state folder logs/NAME).
+  separate_ats: [workday]
 
 # ---------------------------------------------------------------------------
 # NIGHTLY QUIET WINDOW. Scheduled scans self-skip during these hours (the agents

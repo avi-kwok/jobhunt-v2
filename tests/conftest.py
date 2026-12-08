@@ -28,6 +28,11 @@ def _env(monkeypatch, secret_key, tmp_path):
     monkeypatch.setattr(llm_tiebreak, "USAGE_PATH", tmp_path / "llm_usage.json")
     from jobhunt import cli
 
+    monkeypatch.setattr(cli, "_LANE", None)  # a lane scan sets it
+    monkeypatch.setattr(cli, "LOGS_DIR", tmp_path)  # lane folders: tmp_path/<ats>
+    monkeypatch.setattr(cli, "LAST_RUN_PATH", tmp_path / "last_run.json")
+    monkeypatch.setattr(cli, "CRON_LOG_PATH", tmp_path / "worker.log")
+    monkeypatch.setattr(cli, "UPDATES_SENT_PATH", tmp_path / "updates_sent.json")
     monkeypatch.setattr(cli, "HALTED_PATH", tmp_path / "halted_companies.json")
     monkeypatch.setattr(cli, "RATE_WARN_PATH", tmp_path / "rate_warnings.json")
     monkeypatch.setattr(cli, "RATE_HISTORY_PATH", tmp_path / "rate_history.jsonl")

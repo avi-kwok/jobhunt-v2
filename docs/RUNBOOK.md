@@ -130,8 +130,9 @@ pg_dump --version
 ```
 
 8. Confirm cron: `crontab -l` shows a block between `# BEGIN jobhunt-v2` and `# END jobhunt-v2`:
-   scan every 30 min, heartbeat daily 16:00 UTC, backup daily 09:00 UTC, update notes every 10 min.
-   After 30 minutes `tail ~/jobhunt-v2/logs/worker.log` shows a scan.
+   scan every 30 min, Workday scan hourly at minute 7, heartbeat daily 16:00 UTC, backup daily 09:00 UTC,
+   update notes every 10 min. After 30 minutes `tail ~/jobhunt-v2/logs/worker.log` shows a scan; the Workday
+   scan logs to `logs/workday/worker.log`.
 
 ## 5. Subscribe your own channel
 
@@ -160,8 +161,18 @@ with a private manage link appears in that channel. Open it and press **Activate
 - **Logs** (on the worker, in `~/jobhunt-v2/logs/`): `worker.log` (scans), `heartbeat.log`,
   `backup.log`. They are gitignored and redacted, but treat them as private. Web logs: Vercel
   dashboard. Manage tokens appear in `GET /manage?t=` request logs, so treat those as sensitive.
+- **Workday lane**: Workday boards (`politeness.separate_ats` in `config.yaml`) are skipped by the 30-minute scan and
+  fetched by their own hourly cron line, `jobhunt scan --ats workday`, so its slow paced pass never delays other
+  alerts. Its state lives in `logs/workday/` (`last_run.json`, `scan_history.jsonl`, `halted_companies.json`,
+  `challenge_*.json`, `worker.log`, `scan.lock`); everything else in `logs/` is the main scan's. Run any lane command
+  with the folder set: `JOBHUNT_LOGS_DIR=logs/workday .venv/bin/jobhunt halted list` (or `halted resume NAME`);
+  `scan --ats workday` refuses to run without it. The daily heartbeat adds Workday fields (last scan, coverage, manual
+  pauses, halted) and shows "degraded: workday scan stale" when the lane's last scan is over 3 h old or missing;
+  `jobhunt doctor` has a "workday scan" row (PASS, or WARN when stale). Admin pings from a lane scan end with
+  ` [workday]`. To change the Workday cadence, edit the cron line in `deploy/v2/worker-setup.sh` and re-run it
+  (`7 * * * *` = hourly). The `--ats` scan has no scan deadline; its cron `timeout 3300` is its bound. The database and the daily LLM budget file (`logs/llm_usage.json`) are shared.
 - **Pause the worker**: `crontab -l | sed '/^# BEGIN jobhunt-v2/,/^# END jobhunt-v2/{/^[*0-9]/s/^/#PAUSED /;}' | crontab -`
-  comments the three job lines (markers stay). Re-running `worker-setup.sh` restores them. A running scan finishes
+  comments the job lines (markers stay). Re-running `worker-setup.sh` restores them. A running scan finishes
   (or is killed by `timeout 1800`).
 - **Retention**: each scan deletes postings first seen and last seen more than 90 days ago, and
   `pending` subscribers (never activated) created more than 7 days ago. Active, paused and
