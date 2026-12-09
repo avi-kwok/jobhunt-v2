@@ -84,6 +84,9 @@ class EightfoldAdapter(Adapter):
             try:
                 out = self._page(host, domain, query, 0, mode)
             except (httpx.HTTPStatusError, ValueError) as exc:
+                # rate limited: legacy would hit the same host and ignores sort_by
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+                    raise
                 err = err or exc
                 continue
             self._mode[host] = mode

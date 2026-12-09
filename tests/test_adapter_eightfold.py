@@ -106,6 +106,17 @@ def test_html_response_falls_back():
 
 
 @respx.mock
+def test_pcsx_429_does_not_probe_legacy_or_pin():
+    respx.get(PCSX).mock(return_value=httpx.Response(429))
+    legacy = respx.get(LEGACY).mock(return_value=httpx.Response(200, json=fx("legacy_page.json")))
+    ad = EightfoldAdapter()
+    with pytest.raises(httpx.HTTPStatusError):
+        ad.fetch(CO)
+    assert legacy.call_count == 0
+    assert HOST not in ad._mode
+
+
+@respx.mock
 def test_empty_board():
     respx.get(PCSX).mock(return_value=httpx.Response(200, json=pcsx_body([], 0)))
     assert EightfoldAdapter().fetch(CO) == []
