@@ -44,6 +44,8 @@ security.load_env()
 LOGS_DIR = Path(os.environ.get("JOBHUNT_LOGS_DIR") or "logs")
 # Set while a lane scan runs: every admin ping title then ends with " [NAME]".
 _LANE: str | None = None
+# Label for the machine this worker runs on (e.g. oracle-1), recorded in scan_history.jsonl and company_outcomes.jsonl.
+ORIGIN = os.environ.get("JOBHUNT_ORIGIN", "").strip() or "unknown"
 LAST_RUN_PATH = LOGS_DIR / "last_run.json"
 CRON_LOG_PATH = LOGS_DIR / "worker.log"
 # worker.log is appended on EVERY cron fire (incl. quiet-hour skips and flock skips: the
@@ -83,6 +85,10 @@ EMPTY_BOARD_MIN_POSTINGS = 5  # postings seen within the lookback, so tiny board
 EMPTY_BOARD_LOOKBACK = timedelta(days=3)
 # One line per completed scan (see health.py), and the last ping per health alert id.
 SCAN_HISTORY_PATH = LOGS_DIR / "scan_history.jsonl"
+# Per scan, what became of each company: {"ts", "origin", "lane", "c": {name: [state, jobs]}}; and when each was last read OK.
+COMPANY_OUTCOMES_PATH = LOGS_DIR / "company_outcomes.jsonl"
+COMPANY_OUTCOMES_RETENTION = timedelta(days=14)
+COMPANY_LAST_OK_PATH = LOGS_DIR / "company_last_ok.json"
 HEALTH_WARN_PATH = LOGS_DIR / "health_warnings.json"
 HEALTH_WARN_COOLDOWN = timedelta(hours=24)  # per alert id
 
@@ -153,6 +159,8 @@ _ENV_STUB = (
     "DATABASE_URL=\n"
     "# Optional: contact address sent in the scraper User-Agent.\n"
     "JOBHUNT_CONTACT=\n"
+    "# Optional: label for the machine this worker runs on (recorded in scan_history.jsonl and company_outcomes.jsonl).\n"
+    "JOBHUNT_ORIGIN=\n"
 )
 
 
@@ -323,11 +331,13 @@ def scan(
         _write_json(HALTED_PATH, halted)
         console.print(f"[green]Halt expired, polling again: {escape(', '.join(expired))}[/]")
     held = [c.name for c in resolved if c.name in halted]
+    pre: dict[str, str] = {}  # companies not fetched this scan -> why (company_outcomes.jsonl)
     if held:
         resolved = [c for c in resolved if c.name not in halted]
         by_kind: dict[str, list[str]] = {"manual": [], "challenge": [], "429": []}
         for n in held:
             by_kind[_halt_kind(halted[n])].append(n)
+            pre[n] = "halt_" + _halt_kind(halted[n])
         if by_kind["manual"]:
             console.print(
                 f"[yellow]Paused by hand, skipping: {escape(', '.join(by_kind['manual']))}. "
@@ -350,6 +360,7 @@ def scan(
             if not members:
                 continue
             keep = {id(c) for c in members[: (len(members) + 1) // 2]}
+            pre.update({c.name: "skip_caution" for c in members if id(c) not in keep})
             resolved = [c for c in resolved if c.ats != ats or id(c) in keep]
             console.print(
                 f"[yellow]Bot-challenge caution: {ats} was stopped last scan, so only "
@@ -499,7 +510,7 @@ def scan(
         except Exception:  # noqa: BLE001 - liveness marker is best-effort only
             pass
         try:
-            _scan_history_followup(report, cfg, tiebreak, len(new_jobs), len(eligible), totals)
+            _scan_history_followup(report, cfg, tiebreak, len(new_jobs), len(eligible), totals, pre)
         except Exception as exc:  # noqa: BLE001 - history and health pings never break a scan
             console.print(f"[yellow]Scan history skipped:[/] {escape(security.redact(str(exc)))}")
 
@@ -514,7 +525,8 @@ def _separate_ats(cfg) -> list[str]:
     return list(getattr(getattr(cfg, "politeness", None), "separate_ats", None) or [])
 
 
-def _scan_history_followup(report, cfg, tiebreak, new_postings: int, eligible: int, totals: dict) -> None:
+def _scan_history_followup(report, cfg, tiebreak, new_postings: int, eligible: int, totals: dict,
+                           pre: dict[str, str] | None = None) -> None:
     """Append this scan to logs/scan_history.jsonl, print the busiest hosts, run the health alerts."""
     now = datetime.now(timezone.utc)
     configured: dict[str, int] = {}
@@ -528,16 +540,45 @@ def _scan_history_followup(report, cfg, tiebreak, new_postings: int, eligible: i
     entry = health.build_entry(
         report, configured=configured, halted=len(_read_json(HALTED_PATH)), llm=llm,
         new_postings=new_postings, eligible=eligible, alerts_sent=totals["sent"],
-        alerts_failed=totals["failed"], now=now,
+        alerts_failed=totals["failed"], now=now, origin=ORIGIN,
     )
     try:
         health.append_history(SCAN_HISTORY_PATH, entry, now)
     except OSError as exc:  # best-effort, like the other state files
         console.print(f"[yellow]Could not save {SCAN_HISTORY_PATH}:[/] {escape(str(exc))}")
+    _company_outcomes(report, pre or {}, now)
     top = ", ".join(f"{h['host']} {h['requests']} req / {h['jobs']} jobs" for h in entry["top_hosts"][:3])
     if top:
         console.print(f"[dim]top hosts: {escape(top)}[/]")
     _health_followup()
+
+
+def _outcome_state(error: str | None) -> str:
+    """company_outcomes.jsonl state of a finished company from its report error."""
+    if not error:
+        return "ok"
+    if error == "challenge":
+        return "challenge"
+    if error == "HTTP 429":
+        return "429"
+    return f"err:{error}"
+
+
+def _company_outcomes(report, pre: dict[str, str], now: datetime) -> None:
+    """One company_outcomes.jsonl line for this scan, and company_last_ok.json for the `ok` ones."""
+    c: dict[str, list] = {n: [s, 0] for n, s in pre.items()}
+    c.update({n: ["skip_" + r, 0] for n, r in report.skipped.items()})
+    for r in report.companies:
+        e = r.get("error")
+        c[r["name"]] = [_outcome_state(r.get("error")), r.get("jobs", 0)]
+    try:
+        health.append_history(COMPANY_OUTCOMES_PATH, {"ts": now.isoformat(), "origin": ORIGIN, "lane": _LANE, "c": c},
+                              now, COMPANY_OUTCOMES_RETENTION)
+    except OSError as exc:  # best-effort, like the other state files
+        console.print(f"[yellow]Could not save {COMPANY_OUTCOMES_PATH}:[/] {escape(str(exc))}")
+    ok = [n for n, (s, _) in c.items() if s == "ok"]
+    if ok:
+        _write_json(COMPANY_LAST_OK_PATH, {**_read_json(COMPANY_LAST_OK_PATH), **dict.fromkeys(ok, now.isoformat())})
 
 
 def _health_followup() -> None:

@@ -216,6 +216,7 @@ def test_breaker_skips_host_and_defers_rest(conn):
     assert rep.breaker_hosts == ["boards-api.greenhouse.io"]
     assert len(gh) >= 1 and not [c for c in rep.deferred if c.startswith("l")]
     assert rep.hosts["boards-api.greenhouse.io"]["skipped_by_breaker"] == len(gh)
+    assert rep.skipped == dict.fromkeys(gh, "breaker")
     assert sum(1 for c in rep.companies if c["host"] == "api.lever.co") == 3
     assert len(gh) + sum(1 for c in rep.companies if c["host"].startswith("boards")) == 12
     assert any("RATE LIMIT" in e and "boards-api.greenhouse.io" in e for e in errors)
@@ -244,6 +245,7 @@ def test_deadline_stops_submission_and_defers_rest(conn):
     assert time.monotonic() - t < 0.6
     assert rep.deadline_hit
     assert rep.scanned + len(rep.deferred) == 20 and rep.scanned >= 1
+    assert rep.skipped == dict.fromkeys(rep.deferred, "deadline")
     assert any("SCAN DEADLINE" in e for e in errors)
 
 

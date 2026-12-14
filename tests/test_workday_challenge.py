@@ -294,6 +294,7 @@ def test_first_challenge_cautions_the_ats_and_the_stop_defers_the_rest(conn):
     _, _, rep = run(conn, pol(challenge_stop_after=3), _wd(8) + lever, fetch)
     assert called.count("L") == 1 and [n for n in called if n in names] == names[:3]
     assert rep.challenge_stopped == ["workday"] and rep.deferred == names[3:]
+    assert rep.skipped == dict.fromkeys(names[3:], "wave")
     assert rep.to_dict()["challenge_stopped"] == ["workday"]
     assert [c["error"] for c in rep.companies if c["name"] in names] == ["challenge"] * 3
     assert [c["error"] for c in rep.companies if c["name"] == "L"] == [None]

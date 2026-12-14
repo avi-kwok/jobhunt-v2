@@ -84,6 +84,10 @@ first failed response per host); `health.py` computes the yellow admin alerts fr
 (LLM failing, ATS dark, request volume, bot challenge), each at most once per 24 h
 (`logs/health_warnings.json`).
 
+Each scan also appends one line to `logs/company_outcomes.jsonl` (14 days kept): the machine label
+(`JOBHUNT_ORIGIN`), lane, and per company a state (`ok`, `challenge`, `429`, `err:<class>`, `halt_*`,
+`skip_*`) with its job count. `logs/company_last_ok.json` holds when each company was last read OK.
+
 ## Coverage: subsidiary aliases and the Simplify fallback
 
 - `covered_by: <Parent>` on a `config.yaml` company marks a subsidiary whose postings already

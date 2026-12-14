@@ -588,10 +588,10 @@ def _report():
     return r
 
 
-def _followup(report, *, tiebreak=None, configured=None):
+def _followup(report, *, tiebreak=None, configured=None, pre=None):
     cfg = SimpleNamespace(companies=[SimpleNamespace(ats=a) for a, n in (configured or {"workday": 5, "lever": 2}).items()
                                      for _ in range(n)] + [SimpleNamespace(ats="simplify")])
-    cli._scan_history_followup(report, cfg, tiebreak, 7, 3, {"sent": 2, "failed": 1})
+    cli._scan_history_followup(report, cfg, tiebreak, 7, 3, {"sent": 2, "failed": 1}, pre)
 
 
 def _lines():
@@ -651,6 +651,57 @@ def test_history_write_failure_does_not_raise(monkeypatch):
     monkeypatch.delenv("ADMIN_WEBHOOK_URL", raising=False)
     monkeypatch.setattr(cli.health, "append_history", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
     _followup(_report())  # prints a warning, no exception
+
+
+def test_company_outcomes_line_has_every_state_family():
+    rep = _report()
+    rep.companies += [
+        {"name": "D", "host": "h", "seconds": 1.0, "jobs": 0, "error": "challenge", "ats": "workday"},
+        {"name": "E", "host": "h", "seconds": 1.0, "jobs": 0, "error": "HTTP 429", "ats": "workday"},
+        {"name": "F", "host": "h", "seconds": 1.0, "jobs": 0, "error": None, "ats": "workday"},
+    ]
+    rep.skipped = {"G": "deadline", "H": "wave", "I": "breaker"}
+    _followup(rep, pre={"J": "halt_manual", "K": "skip_caution"})
+    (line,) = [json.loads(x) for x in cli.COMPANY_OUTCOMES_PATH.read_text().splitlines()]
+    assert line["ts"] == _lines()[0]["ts"] and line["lane"] is None and line["origin"] == "unknown"
+    assert line["c"] == {"J": ["halt_manual", 0], "K": ["skip_caution", 0], "G": ["skip_deadline", 0],
+                         "H": ["skip_wave", 0], "I": ["skip_breaker", 0], "A": ["ok", 4],
+                         "B": ["err:HTTP 500", 0], "C": ["ok", 2], "D": ["challenge", 0],
+                         "E": ["429", 0], "F": ["ok", 0]}
+    assert set(cli._read_json(cli.COMPANY_LAST_OK_PATH)) == {"A", "C", "F"}
+    assert _lines()[0]["origin"] == "unknown"
+
+
+def test_company_last_ok_keeps_older_entries_and_updates_ok_only():
+    cli._write_json(cli.COMPANY_LAST_OK_PATH, {"A": "old", "B": "old", "Z": "old"})
+    _followup(_report())
+    got = cli._read_json(cli.COMPANY_LAST_OK_PATH)
+    assert got["B"] == "old" and got["Z"] == "old" and got["A"] != "old" and got["C"] != "old"
+
+
+def test_company_outcomes_write_failure_does_not_raise(monkeypatch):
+    monkeypatch.delenv("ADMIN_WEBHOOK_URL", raising=False)
+    real = cli.health.append_history
+
+    def boom(path, *a):
+        if path == cli.COMPANY_OUTCOMES_PATH:
+            raise OSError("disk full")
+        return real(path, *a)
+
+    monkeypatch.setattr(cli.health, "append_history", boom)
+    _followup(_report())
+    assert len(_lines()) == 1
+
+
+def test_history_retention_argument_overrides_default():
+    from jobhunt import health
+
+    now = datetime.now(timezone.utc)
+    path = cli.COMPANY_OUTCOMES_PATH
+    path.write_text("".join(json.dumps({"ts": (now - timedelta(days=d)).isoformat(), "d": d}) + "\n"
+                            for d in (20, 15, 10, 1)))
+    health.append_history(path, {"ts": now.isoformat(), "d": 0}, now, timedelta(days=14))
+    assert [json.loads(x)["d"] for x in path.read_text().splitlines()] == [10, 1, 0]
 
 
 def _hist_line(now, mins_ago, *, llm=None, ats=None, failures=None):

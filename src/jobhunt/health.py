@@ -33,7 +33,7 @@ def _ts(entry: dict) -> datetime | None:
 
 def build_entry(report, *, configured: dict[str, int], halted: int, llm: dict,
                 new_postings: int, eligible: int, alerts_sent: int, alerts_failed: int,
-                now: datetime) -> dict:
+                now: datetime, origin: str = "unknown") -> dict:
     """One scan_history line from a ScanReport (its companies carry `ats`)."""
     host_ats = {c["host"]: c.get("ats") or "" for c in report.companies}
     ats: dict[str, dict] = {
@@ -57,6 +57,7 @@ def build_entry(report, *, configured: dict[str, int], halted: int, llm: dict,
     top = sorted(report.hosts.items(), key=lambda kv: kv[1].get("requests", 0), reverse=True)
     entry = {
         "ts": now.isoformat(),
+        "origin": origin,
         "total_seconds": round(report.total_seconds, 2),
         "companies_scanned": report.scanned,
         "companies_errored": report.errored,
@@ -97,14 +98,14 @@ def read_history(path: Path) -> list[dict]:
     return out
 
 
-def append_history(path: Path, entry: dict, now: datetime) -> None:
-    """Append one line; when the oldest line is past HISTORY_RETENTION rewrite without the
-    expired ones. Raises OSError (the caller warns and carries on)."""
+def append_history(path: Path, entry: dict, now: datetime, retention: timedelta = HISTORY_RETENTION) -> None:
+    """Append one line; when the oldest line is past `retention` (default HISTORY_RETENTION)
+    rewrite without the expired ones. Raises OSError (the caller warns and carries on)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     old = read_history(path)
     first = _ts(old[0]) if old else None
-    if first is not None and now - first > HISTORY_RETENTION:
-        keep = [e for e in old if (t := _ts(e)) is None or now - t <= HISTORY_RETENTION]
+    if first is not None and now - first > retention:
+        keep = [e for e in old if (t := _ts(e)) is None or now - t <= retention]
         path.write_text("".join(json.dumps(e) + "\n" for e in keep + [entry]))
         return
     with path.open("a") as f:

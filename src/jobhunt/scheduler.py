@@ -98,6 +98,7 @@ class ScanReport:
     errored: int = 0
     deadline_hit: bool = False
     deferred: list[str] = field(default_factory=list)
+    skipped: dict[str, str] = field(default_factory=dict)  # deferred name -> deadline | wave | breaker
     breaker_hosts: list[str] = field(default_factory=list)
     companies: list[dict] = field(default_factory=list)  # name, host, seconds, jobs, error
     hosts: dict[str, dict[str, int]] = field(default_factory=dict)
@@ -188,9 +189,10 @@ def fetch_concurrently(
         except Exception as exc:  # noqa: BLE001 - never abort the run
             return [], local, clock() - t0, exc
 
-    def defer(items, host=None):
+    def defer(items, reason, host=None):
         for _, c in items:
             report.deferred.append(c.name)
+            report.skipped[c.name] = reason
             if host:
                 stats.add(host, "skipped_by_breaker")
 
@@ -208,18 +210,18 @@ def fetch_concurrently(
                     report.breaker_hosts.append(h)
             if deadline_at is not None and now >= deadline_at and pending:
                 report.deadline_hit = True
-                defer(pending)
+                defer(pending, "deadline")
                 pending = []
             if report.challenge_stopped:
                 stopped = set(report.challenge_stopped)
-                defer([item for item in pending if (item[1].ats or "") in stopped])
+                defer([item for item in pending if (item[1].ats or "") in stopped], "wave")
                 pending = [item for item in pending if (item[1].ats or "") not in stopped]
             if any(st.tripped for st in hosts.values()):
                 keep = []
                 for item in pending:
                     h = host_key(item[1])
                     if hosts.get(h) and hosts[h].tripped:
-                        defer([item], host=h)
+                        defer([item], "breaker", host=h)
                     else:
                         keep.append(item)
                 pending = keep

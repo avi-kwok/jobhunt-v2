@@ -87,7 +87,10 @@ def test_lane_scan_fetches_only_its_ats_into_its_own_folder(tmp_path, monkeypatc
     r = _scan(tmp_path, "--ats", "workday")
     assert r.exit_code == 0, r.output
     assert {c.ats for c in seen[0]} == {"workday"} and len(seen[0]) == 3
-    assert {p.name for p in lane.iterdir()} >= {"last_run.json", "scan_history.jsonl", "halted_companies.json"}
+    assert {p.name for p in lane.iterdir()} >= {"last_run.json", "scan_history.jsonl", "halted_companies.json",
+                                                  "company_outcomes.jsonl", "company_last_ok.json"}
+    (out,) = [json.loads(x) for x in (lane / "company_outcomes.jsonl").read_text().splitlines()]
+    assert out["lane"] == "workday" and out["c"]["W1"] == ["ok", 1]
     (line,) = [json.loads(x) for x in (lane / "scan_history.jsonl").read_text().splitlines()]
     assert list(line["ats"]) == ["workday"]
     assert [p.name for p in tmp_path.iterdir() if p.is_file() and not p.name.startswith("s.db")] == []
