@@ -1226,8 +1226,10 @@ companies:
   host: www.atlassian.com
 - name: Avalara
   priority: 4
-  ats: icims
-  host: careers.avalara.com
+  ats: workday
+  tenant: avalara
+  wd: wd1
+  site: avalara_careers
 - name: DocuSign
   priority: 4
   ats: icims
