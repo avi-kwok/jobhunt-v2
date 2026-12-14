@@ -29,6 +29,7 @@ def pcsx_body(ids, count):
 @pytest.fixture(autouse=True)
 def _no_sleep(monkeypatch):
     monkeypatch.setattr("jobhunt.adapters.base.time.sleep", lambda s: None)
+    monkeypatch.setattr(eightfold.time, "sleep", lambda s: None)
 
 
 @respx.mock
@@ -142,3 +143,20 @@ def test_pinned_mode_skips_pcsx_probe():
     co = CompanyConfig(name="Ex", ats="eightfold", host=HOST, slug="ex.com", eightfold_mode="legacy")
     EightfoldAdapter().fetch(co)
     assert pcsx.call_count == 0 and legacy.call_count == len(QUERIES)
+
+
+@respx.mock
+def test_pause_between_requests_not_before_first(monkeypatch):
+    sleeps: list[float] = []
+    monkeypatch.setattr(eightfold.time, "sleep", sleeps.append)
+
+    def handler(request):
+        start = int(request.url.params["start"])
+        ids = list(range(start, min(start + 10, 25))) if request.url.params["query"] == "intern" else []
+        return httpx.Response(200, json=pcsx_body(ids, 25 if ids else 0))
+
+    respx.get(PCSX).mock(side_effect=handler)
+    EightfoldAdapter().fetch(CO)
+    assert len(respx.calls) == 3 + len(QUERIES) - 1  # 3 intern pages, 1 each for the other queries
+    assert len(sleeps) == len(respx.calls) - 1
+    assert all(eightfold.REQUEST_GAP[0] <= s <= eightfold.REQUEST_GAP[1] for s in sleeps)

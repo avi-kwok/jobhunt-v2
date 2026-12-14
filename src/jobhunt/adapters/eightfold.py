@@ -20,6 +20,8 @@ and dedupe by position id. The list payload carries no description.
 
 from __future__ import annotations
 
+import random
+import time
 from datetime import datetime, timezone
 
 import httpx
@@ -31,8 +33,16 @@ QUERIES = ("intern", "co-op", "student")
 MAX_PAGES = 10  # per query (=100 postings); the search is already narrowed server-side
 PAGE_SIZE = 10  # Eightfold's fixed page size; we advance by what we actually receive
 
+# Jittered pause, in seconds, before every request after the first one fetch() makes for a
+# company: its searches and pages all hit one host back to back, which trips a burst 429.
+REQUEST_GAP = (1.0, 2.0)
+
 PCSX = "https://{host}/api/pcsx/search"
 LEGACY = "https://{host}/api/apply/v2/jobs"
+
+
+def _pace() -> None:
+    time.sleep(random.uniform(*REQUEST_GAP))
 
 
 def _ts(value) -> datetime | None:
@@ -51,13 +61,15 @@ class EightfoldAdapter(Adapter):
         self._mode: dict[str, str] = {}  # host -> "pcsx" | "legacy"
 
     # -- one page, either endpoint ------------------------------------------
-    def _page(self, host: str, domain: str, query: str, start: int, mode: str):
+    def _page(self, host: str, domain: str, query: str, start: int, mode: str, pause: bool = True):
         url = (PCSX if mode == "pcsx" else LEGACY).format(host=host)
         # Newest first: the default relevance order buries fresh postings past the page cap
         # (Lockheed has 200+ "intern" hits). Legacy ignores sort_by; its tenants are small.
         params = {"domain": domain, "query": query, "start": start, "sort_by": "timestamp"}
         if mode == "legacy":
             params["num"] = PAGE_SIZE
+        if pause:
+            _pace()
         resp = request_with_retry(self.client, "GET", url, params=params)
         resp.raise_for_status()
         body = resp.json()  # HTML for a tenant without this endpoint -> ValueError
@@ -68,7 +80,7 @@ class EightfoldAdapter(Adapter):
             raise ValueError(f"{host}: unexpected {mode} payload")
         return positions, body.get("count") or 0
 
-    def _first_page(self, host: str, domain: str, query: str, pinned: str | None = None):
+    def _first_page(self, host: str, domain: str, query: str, pinned: str | None = None, pause: bool = True):
         """Probe pcsx, then legacy, once per host; pin the mode that worked.
 
         ``pinned`` (config ``eightfold_mode``) skips the probe entirely.
@@ -78,11 +90,11 @@ class EightfoldAdapter(Adapter):
         elif pinned:
             raise ValueError(f"{host}: eightfold_mode must be 'pcsx' or 'legacy', got {pinned!r}")
         if host in self._mode:
-            return self._page(host, domain, query, 0, self._mode[host])
+            return self._page(host, domain, query, 0, self._mode[host], pause)
         err: Exception | None = None
         for mode in ("pcsx", "legacy"):
             try:
-                out = self._page(host, domain, query, 0, mode)
+                out = self._page(host, domain, query, 0, mode, pause or mode == "legacy")
             except (httpx.HTTPStatusError, ValueError) as exc:
                 # rate limited: legacy would hit the same host and ignores sort_by
                 if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
@@ -101,8 +113,8 @@ class EightfoldAdapter(Adapter):
             raise ValueError(f"{company.name}: eightfold adapter needs host and slug (domain)")
 
         seen: dict[str, Job] = {}
-        for query in QUERIES:
-            positions, count = self._first_page(host, domain, query, company.eightfold_mode)
+        for i, query in enumerate(QUERIES):
+            positions, count = self._first_page(host, domain, query, company.eightfold_mode, pause=i > 0)
             start = 0
             for page in range(MAX_PAGES):
                 for p in positions:
