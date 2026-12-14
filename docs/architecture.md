@@ -228,8 +228,8 @@ datetime is stored and gated by freshness. `deadline` is accepted but not stored
 `worker-setup.sh` is idempotent and targets a new Oracle Always Free A1.Flex VM (Ubuntu 22.04 or
 24.04, aarch64, IPv4 only): installs Python 3.11+ (deadsnakes on 22.04), `postgresql-client-17`
 from the PGDG apt repo (`PG_CLIENT_VERSION` overrides; its major must be >= the server's, check
-`SHOW server_version`), clones or pulls the repo to `~/jobhunt-v2`, builds `.venv`, creates `.env`
-(mode 600) only if missing, sets the system clock to UTC, and replaces a marker-delimited crontab block:
+`SHOW server_version`), clones or pulls the repo to `~/jobhunt-v2`, builds `.venv` from a standalone CPython installed with uv (`VENV_PYTHON_VERSION`, default 3.11; the apt Python only bootstraps the uv tool venv `~/.uvtool`), creates `.env`
+(mode 600) only if missing, sets the system clock to UTC, and replaces a marker-delimited crontab block. The standalone Python gets no apt security updates: update it with `uv python install <version>` and rebuild `.venv`. An existing `.venv` on the apt Python is kept with a warning (Workday bot-challenges that build); the script prints the rebuild commands.
 
 | Job | Schedule (UTC) | Log |
 |---|---|---|

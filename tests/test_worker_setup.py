@@ -61,6 +61,15 @@ def test_block_has_five_jobs_with_required_shape():
     assert updates.startswith("*/10 * * * * ") and "updates send --ref origin/main" in updates
 
 
+def test_in_dir():
+    uv = "/home/u/.local/share/uv/python"
+    ok = _bash(f'in_dir "{uv}/cpython-3.11.18-linux-aarch64-gnu/bin/python3.11" "{uv}" && echo yes')
+    assert ok == "yes\n"
+    for p in ("/usr/bin/python3.12", f"{uv}-other/bin/python3", uv):
+        r = subprocess.run(["bash", "-c", f'source "{SETUP}"; in_dir "{p}" "{uv}"'])
+        assert r.returncode == 1
+
+
 def test_merge_into_empty_crontab():
     out = _merge("")
     assert out.count("# BEGIN jobhunt-v2") == 1 and out.count("# END jobhunt-v2") == 1
