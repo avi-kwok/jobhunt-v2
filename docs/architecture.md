@@ -259,6 +259,12 @@ one real call (skip with `--no-live`). v2 shares no VM, database or webhook with
 encrypts, activates now), `subscriber list`, `subscriber remove ID`. `--db` takes a SQLite path or
 a postgres URL; default is `DATABASE_URL` if set, else `jobhunt_v2.db`.
 
+`jobhunt deliveries skip NAME --only ID [--apply]` marks every stored posting of company NAME as already
+delivered ('sent', no `sent_at`) for every active subscriber except ID, so a company whose posting IDs changed
+can be alerted to one subscriber only. Without `--apply` it prints counts and writes nothing; it is idempotent,
+leaves existing 'sent' rows alone and turns 'pending'/'failed' ones into 'sent'. It covers all of the company's
+postings, not only the eligible ones, so a later `rejudge` cannot alert the skipped subscribers.
+
 ## Environment variables
 
 | Var | Used by |

@@ -190,6 +190,12 @@ with a private manage link appears in that channel. Open it and press **Activate
   `http://127.0.0.1:8765/`. It is bound to localhost on the VM, needs no open port, and adds nothing to
   the public site. Ctrl+C (or closing the SSH session) stops it.
 - **Remove a subscriber**: `.venv/bin/jobhunt subscriber remove ID`.
+- **Resume a company whose posting IDs changed, alerting only yourself to its backlog**: (a) in the Workday lane
+  folder, `JOBHUNT_LOGS_DIR=logs/workday .venv/bin/jobhunt halted resume "NAME"`; (b) one
+  `JOBHUNT_LOGS_DIR=logs/workday .venv/bin/jobhunt scan --ats workday --no-notify` pass stores and classifies the
+  postings and alerts nobody; (c) `.venv/bin/jobhunt deliveries skip "NAME" --only YOUR_ID` (dry run), then again with
+  `--apply`: every other active subscriber now counts as already alerted; (d) the next hourly scan alerts only
+  YOUR_ID. Postings first seen after step (c) alert everyone as usual. Run (c) before any other scan of that company.
 - **Restore from backup** (`~/backups/jobhunt-<UTC stamp>.dump`, 7 newest kept). Use the session
   pooler URL, from a client whose major version is >= the server's:
 

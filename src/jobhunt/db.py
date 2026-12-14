@@ -805,6 +805,50 @@ def mark_failed(conn: Conn, sub_id: int, uids: list[str]) -> None:
     conn.commit()
 
 
+def skip_company_deliveries(
+    conn: Conn, company: str, only_id: int, apply: bool = False
+) -> dict[str, int]:
+    """Record every stored posting of `company` as already delivered to every active subscriber
+    except `only_id`. Rows are 'sent' with no `sent_at`, so they block sending (`blocked_uids`,
+    `reserve_delivery`) but stay out of the 24h sent counts. Existing 'sent' rows are left alone;
+    'pending' and 'failed' rows become 'sent'. One transaction. Without `apply` only counts.
+
+    Returns postings, eligible (currently), subscribers, inserts, upgrades."""
+    one = lambda sql, *a: conn.execute(sql, a).fetchone()[0]  # noqa: E731
+    mine = "SELECT uid FROM postings WHERE company=?"
+    subs = "SELECT id FROM subscribers WHERE status='active' AND id<>?"
+    out = {
+        "postings": one("SELECT COUNT(*) FROM postings WHERE company=?", company),
+        "eligible": one(
+            "SELECT COUNT(*) FROM postings p JOIN posting_tags t ON t.uid=p.uid "
+            "WHERE p.company=? AND t.eligible=1", company),
+        "subscribers": one(f"SELECT COUNT(*) FROM ({subs}) x", only_id),
+        "inserts": one(
+            "SELECT COUNT(*) FROM subscribers s CROSS JOIN postings p WHERE p.company=? "
+            "AND s.status='active' AND s.id<>? AND NOT EXISTS (SELECT 1 FROM deliveries d "
+            "WHERE d.subscriber_id=s.id AND d.uid=p.uid)", company, only_id),
+        "upgrades": one(
+            f"SELECT COUNT(*) FROM deliveries WHERE status<>'sent' AND uid IN ({mine}) "
+            f"AND subscriber_id IN ({subs})", company, only_id),
+    }
+    if apply:
+        now = utcnow_iso()
+        conn.execute(
+            "INSERT INTO deliveries (subscriber_id, uid, status, attempts, updated_at) "
+            "SELECT s.id, p.uid, 'sent', 0, ? FROM subscribers s CROSS JOIN postings p "
+            "WHERE p.company=? AND s.status='active' AND s.id<>? "
+            "ON CONFLICT (subscriber_id, uid) DO NOTHING",
+            (now, company, only_id),
+        )
+        conn.execute(
+            f"UPDATE deliveries SET status='sent', updated_at=? WHERE status<>'sent' "
+            f"AND uid IN ({mine}) AND subscriber_id IN ({subs})",
+            (now, company, only_id),
+        )
+        conn.commit()
+    return out
+
+
 # ---- retention + stats ----------------------------------------------------
 
 

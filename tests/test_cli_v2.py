@@ -836,3 +836,130 @@ def test_scan_prints_start_line_writes_history_and_top_hosts(tmp_path, monkeypat
     assert line["companies_scanned"] == 1 and line["top_hosts"][0]["host"] == "h.example"
     seed = runner.invoke(cli.app, ["scan", "--db", path, "--seed", "--no-jitter"], env={"COLUMNS": "300"})
     assert "scan start" not in seed.output and len(_lines()) == 1
+
+
+# ---- deliveries skip -------------------------------------------------------
+
+
+class _Sink:
+    def __init__(self, log):
+        self.log = log
+
+    def send_embeds(self, embeds):
+        self.log.extend(e["title"] for e in embeds)
+
+
+def _skip_setup(conn, subs=3):
+    """Subscribers 1..subs (active) and Acme postings 1 (eligible), 2 (rejected), 3 (eligible);
+    Other posting 4 (eligible)."""
+    from conftest import make_sub
+    from jobhunt.classify import Classification
+    from jobhunt.models import Job
+
+    old = datetime.now(timezone.utc) - timedelta(days=1)
+    ids = [make_sub(conn, n, activated_at=old) for n in range(1, subs + 1)]
+    for i, (company, ok) in enumerate(
+        [("Acme", True), ("Acme", False), ("Acme", True), ("Other", True)], start=1
+    ):
+        db.insert_posting(conn, Job(source="x", company=company, external_id=str(i),
+                                    title=f"Intern {i}", url=f"https://e/{i}", location="Toronto, ON"))
+        db.upsert_tags(conn, Job(source="x", company=company, external_id=str(i),
+                                 title="t", url="u").uid,
+                       Classification(eligible=ok, level="internship", countries=["CA"]))
+    return ids
+
+
+def _next_run(conn):
+    """One real delivery run; returns {subscriber id: titles sent}."""
+    sent: dict[int, list[str]] = {}
+    plan = cli.pipeline.match_subscribers(None, conn)
+    for sub in db.list_active_subscribers(conn):
+        sent[sub.id] = []
+        cli.pipeline.deliver(conn, sub, plan[sub.id],
+                             notifier_factory=lambda url, s=sent[sub.id]: _Sink(s), log=lambda m: None)
+    return sent
+
+
+def _skip(path, *args):
+    return runner.invoke(cli.app, ["deliveries", "skip", *args, "--db", path])
+
+
+def test_deliveries_skip_blocks_others_and_keeps_only_subscriber(tmp_path):
+    path = str(tmp_path / "s.db")
+    conn = db.connect(path)
+    a, b, c = _skip_setup(conn)
+    r = _skip(path, "Acme", "--only", str(a), "--apply")
+    assert r.exit_code == 0 and "6 row(s) written" in r.output and "2 eligible now" in r.output
+    sent = _next_run(conn)
+    # a gets Acme x2 + Other; the skipped ones only the other company's posting
+    assert len(sent[a]) == 3 and sent[b] == sent[c] == ["Other — Intern 4"]
+    assert conn.execute("SELECT COUNT(*) FROM deliveries WHERE subscriber_id=? AND status='sent' "
+                        "AND sent_at IS NULL", (b,)).fetchone()[0] == 3
+    assert db.stats_24h(conn)["sent_24h"] == 5  # real alerts only: the skipped rows add nothing
+    conn.close()
+
+
+def test_deliveries_skip_blocks_posting_flipped_eligible_later(tmp_path):
+    from jobhunt.classify import Classification
+
+    path = str(tmp_path / "f.db")
+    conn = db.connect(path)
+    a, b, _c = _skip_setup(conn)
+    _skip(path, "Acme", "--only", str(a), "--apply")
+    uid = conn.execute("SELECT uid FROM postings WHERE title='Intern 2'").fetchone()[0]
+    db.upsert_tags(conn, uid, Classification(eligible=True, level="internship", countries=["CA"]))
+    sent = _next_run(conn)
+    assert sent[b] == ["Other — Intern 4"] and any("Intern 2" in t for t in sent[a])
+    conn.close()
+
+
+def test_deliveries_skip_pending_and_failed_rows_are_not_retried(tmp_path):
+    path = str(tmp_path / "p.db")
+    conn = db.connect(path)
+    a, b, c = _skip_setup(conn)
+    old = db.to_iso(datetime.now(timezone.utc) - timedelta(hours=3))
+    uids = [r[0] for r in conn.execute("SELECT uid FROM postings WHERE title IN ('Intern 1','Intern 3')")]
+    conn.execute("INSERT INTO deliveries (subscriber_id, uid, status, attempts, updated_at) "
+                 "VALUES (?,?,'pending',1,?)", (b, uids[0], old))
+    conn.execute("INSERT INTO deliveries (subscriber_id, uid, status, attempts, updated_at) "
+                 "VALUES (?,?,'failed',2,?)", (c, uids[1], old))
+    conn.commit()
+    r = _skip(path, "Acme", "--only", str(a), "--apply")
+    assert "2 pending/failed -> sent" in r.output
+    sent = _next_run(conn)
+    assert sent[b] == sent[c] == ["Other — Intern 4"]
+    conn.close()
+
+
+def test_deliveries_skip_dry_run_idempotent_and_never_touches_sent_or_only(tmp_path):
+    path = str(tmp_path / "d.db")
+    conn = db.connect(path)
+    a, b, _c = _skip_setup(conn)
+    uid = conn.execute("SELECT uid FROM postings WHERE title='Intern 1'").fetchone()[0]
+    db.reserve_delivery(conn, b, uid)
+    db.mark_sent(conn, b, [uid])
+    sent_at = conn.execute("SELECT sent_at FROM deliveries WHERE subscriber_id=?", (b,)).fetchone()[0]
+    r = _skip(path, "Acme", "--only", str(a))
+    assert r.exit_code == 0 and "would be written" in r.output and "5 row(s)" in r.output
+    assert conn.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0] == 1
+    assert "5 row(s) written" in _skip(path, "Acme", "--only", str(a), "--apply").output
+    assert "0 row(s) written" in _skip(path, "Acme", "--only", str(a), "--apply").output
+    assert conn.execute("SELECT sent_at FROM deliveries WHERE subscriber_id=? AND uid=?",
+                        (b, uid)).fetchone()[0] == sent_at
+    assert conn.execute("SELECT COUNT(*) FROM deliveries WHERE subscriber_id=?", (a,)).fetchone()[0] == 0
+    # another company's postings are untouched
+    assert conn.execute("SELECT COUNT(*) FROM deliveries d JOIN postings p ON p.uid=d.uid "
+                        "WHERE p.company='Other'").fetchone()[0] == 0
+    conn.close()
+
+
+def test_deliveries_skip_refuses_unknown_company_and_subscriber(tmp_path):
+    path = str(tmp_path / "r.db")
+    conn = db.connect(path)
+    a, _b, _c = _skip_setup(conn)
+    conn.close()
+    r = _skip(path, "Nope", "--only", str(a), "--apply")
+    assert r.exit_code == 1 and "No stored postings" in r.output
+    r = _skip(path, "Acme", "--only", "999", "--apply")
+    assert r.exit_code == 1 and "No subscriber 999" in r.output
+    assert _skip(path, "Acme", "--apply").exit_code == 2  # --only is required

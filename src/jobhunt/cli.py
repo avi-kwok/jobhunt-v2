@@ -975,6 +975,39 @@ def subscriber_remove(
     console.print(f"Removed subscriber {sub_id}.")
 
 
+deliveries_app = typer.Typer(help="Delivery history admin.", no_args_is_help=True)
+app.add_typer(deliveries_app, name="deliveries")
+
+
+@deliveries_app.command("skip")
+def deliveries_skip(
+    company: str = typer.Argument(..., metavar="NAME", help="Company name exactly as stored."),
+    only: int = typer.Option(..., "--only", help="Subscriber ID that is NOT skipped."),
+    apply: bool = typer.Option(False, "--apply", help="Write the rows (default: only print counts)."),
+    db_path: str = typer.Option(None, "--db", help=DB_HELP),
+) -> None:
+    """Mark NAME's stored postings as already delivered to every active subscriber except --only."""
+    conn = v2db.connect(db_path)
+    try:
+        if v2db.get_subscriber(conn, only) is None:
+            console.print(f"[red]No subscriber {only}.[/]")
+            raise typer.Exit(1)
+        if not conn.execute("SELECT 1 FROM postings WHERE company=? LIMIT 1", (company,)).fetchone():
+            console.print(f"[red]No stored postings for {escape(company)}.[/]")
+            raise typer.Exit(1)
+        n = v2db.skip_company_deliveries(conn, company, only, apply)
+    finally:
+        conn.close()
+    console.print(
+        f"{escape(company)}: {n['postings']} posting(s), {n['eligible']} eligible now; "
+        f"{n['subscribers']} subscriber(s) skipped; "
+        f"{n['inserts'] + n['upgrades']} row(s) {'written' if apply else 'would be written'} "
+        f"({n['inserts']} new, {n['upgrades']} pending/failed -> sent)."
+    )
+    if not apply:
+        console.print("[dim]Dry run: nothing written. Add --apply.[/]")
+
+
 BROADCAST_FOOTER = "Job alerts only? Untick jobhunt updates on your manage page."
 FEEDBACK_LINE = ("**Feedback?** Tell us what's working and what isn't (anonymous, about a minute): "
                  "https://jobhunt.avikwok.dev/feedback")

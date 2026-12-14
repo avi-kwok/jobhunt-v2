@@ -153,6 +153,42 @@ def test_reserve_delivery_semantics(conn):
     assert row["sent_at"] is not None and row["attempts"] == 2
 
 
+def test_skip_company_deliveries(conn):
+    jobs = [_job(i) for i in (1, 2, 3)]
+    other = Job(source="gh", company="Other", external_id="9", title="SWE Intern 9",
+                url="https://x/9", location="Toronto, ON")
+    db.insert_new_postings(conn, jobs + [other])
+    only, a, b, c = (make_sub(conn, n) for n in (1, 2, 3, 4))
+    paused = make_sub(conn, 5, status="paused")
+    uids = [j.uid for j in jobs]
+    db.reserve_delivery(conn, only, uids[0])  # only's row: must stay pending
+    db.reserve_delivery(conn, a, uids[0])  # pending -> sent
+    db.reserve_delivery(conn, b, uids[1])
+    db.mark_failed(conn, b, [uids[1]])  # failed -> sent
+    db.reserve_delivery(conn, c, uids[2])
+    db.mark_sent(conn, c, [uids[2]])  # already sent: keeps sent_at
+    sent_at = conn.execute("SELECT sent_at FROM deliveries WHERE subscriber_id=?", (c,)).fetchone()[0]
+
+    dry = db.skip_company_deliveries(conn, "Acme", only)
+    assert dry == {"postings": 3, "eligible": 0, "subscribers": 3, "inserts": 6, "upgrades": 2}
+    assert _count(conn, "deliveries") == 4
+    assert db.skip_company_deliveries(conn, "Acme", only, apply=True) == dry
+
+    rows = conn.execute("SELECT subscriber_id, uid, status, sent_at FROM deliveries").fetchall()
+    assert len(rows) == 3 * 3 + 1
+    for r in rows:
+        if r["subscriber_id"] == only:
+            assert r["status"] == "pending"
+        else:
+            assert r["status"] == "sent" and r["uid"] in uids
+            assert (r["sent_at"] == sent_at) if (r["subscriber_id"], r["uid"]) == (c, uids[2]) \
+                else r["sent_at"] is None
+    assert not [r for r in rows if r["subscriber_id"] == paused]
+    again = db.skip_company_deliveries(conn, "Acme", only, apply=True)
+    assert again["inserts"] == 0 and again["upgrades"] == 0
+    assert db.blocked_uids(conn, a) == set(uids)
+
+
 def test_stale_pending_becomes_retryable(conn):
     j = _job(1)
     db.insert_new_postings(conn, [j])
