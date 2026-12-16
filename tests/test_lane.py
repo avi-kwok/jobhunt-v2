@@ -225,11 +225,12 @@ def test_halted_hint_points_at_the_lane_folder(tmp_path, monkeypatch):
     assert "JOBHUNT_LOGS_DIR" not in runner.invoke(cli.app, ["halted", "resume", "W1"]).output
 
 
-@pytest.mark.parametrize("extra, expect_deadline", [(("--ats", "workday"), False), ((), True)])
-def test_only_the_plain_scan_passes_a_scan_deadline(tmp_path, monkeypatch, extra, expect_deadline):
+@pytest.mark.parametrize("extra, expect_deadline", [(("--ats", "workday"), 3000), ((), 1000)])
+def test_each_scan_passes_its_own_deadline(tmp_path, monkeypatch, extra, expect_deadline):
     def cfg():
         c = _cfg()
         c.politeness.scan_deadline_seconds = 1000
+        c.politeness.ats_scan_deadline_seconds = 3000
         return c
 
     monkeypatch.setattr(cli, "load_config", cfg)
@@ -241,4 +242,34 @@ def test_only_the_plain_scan_passes_a_scan_deadline(tmp_path, monkeypatch, extra
     monkeypatch.setattr(cli.pipeline, "ingest", lambda *a, **kw: (kws.append(kw), inner(*a, **kw))[1])
     r = _scan(tmp_path, *extra)
     assert r.exit_code == 0, r.output
-    assert bool(kws[0]["deadline_seconds"]) is expect_deadline
+    assert kws[0]["deadline_seconds"] == pytest.approx(expect_deadline, abs=60)
+
+
+def _deadline_kws(tmp_path, monkeypatch, cfg_fn, *extra):
+    monkeypatch.setattr(cli, "load_config", cfg_fn)
+    if extra:
+        _lane_dir(monkeypatch, tmp_path)
+    kws = []
+    _ingest(monkeypatch, [])
+    inner = cli.pipeline.ingest
+    monkeypatch.setattr(cli.pipeline, "ingest", lambda *a, **kw: (kws.append(kw), inner(*a, **kw))[1])
+    r = _scan(tmp_path, *extra)
+    assert r.exit_code == 0, r.output
+    return kws[0]["deadline_seconds"]
+
+
+def test_lane_deadline_zero_is_explicit_not_the_plain_default(tmp_path, monkeypatch):
+    def cfg():
+        c = _cfg()
+        c.politeness.ats_scan_deadline_seconds = 0
+        return c
+
+    assert _deadline_kws(tmp_path, monkeypatch, cfg, "--ats", "workday") == 0
+
+
+@pytest.mark.parametrize("extra", [("--ats", "workday"), ()])
+def test_exhausted_deadline_stays_a_tiny_deadline(tmp_path, monkeypatch, extra):
+    ticks = iter(range(0, 10**9, 10**5))  # every clock read is 1e5 s after the last: scan_t0 is long past
+    monkeypatch.setattr(cli.time, "monotonic", lambda: next(ticks))
+    got = _deadline_kws(tmp_path, monkeypatch, _cfg, *extra)
+    assert 0 < got < 1

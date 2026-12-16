@@ -202,6 +202,7 @@ politeness:
   # max_workers: 6                # total fetch threads
   # per_host_concurrency: 2       # requests in flight per host (drops to 1 after a 429)
   # scan_deadline_seconds: 1500   # stop starting companies after this; rest run first next scan
+  # ats_scan_deadline_seconds: 2400   # the same for a scan started with --ats (cron timeout 3300)
   # breaker_threshold: 3          # consecutive 429/403 from one host -> skip its rest this scan
   # A steady per-tenant challenge rate (about a third of Workday tenants) must not stop the scan; a wave must.
   # challenge_stop_after: 8       # of the last challenge_window finished companies of one ATS challenged -> defer its rest; next scan polls half

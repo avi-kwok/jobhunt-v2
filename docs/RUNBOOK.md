@@ -170,7 +170,7 @@ with a private manage link appears in that channel. Open it and press **Activate
   pauses, halted) and shows "degraded: workday scan stale" when the lane's last scan is over 3 h old or missing;
   `jobhunt doctor` has a "workday scan" row (PASS, or WARN when stale). Admin pings from a lane scan end with
   ` [workday]`. To change the Workday cadence, edit the cron line in `deploy/v2/worker-setup.sh` and re-run it
-  (`7 * * * *` = hourly). The `--ats` scan has no scan deadline; its cron `timeout 3300` is its bound. The database and the daily LLM budget file (`logs/llm_usage.json`) are shared.
+  (`7 * * * *` = hourly). The `--ats` scan has its own soft deadline, `politeness.ats_scan_deadline_seconds` (2400 s), below its cron `timeout 3300`; a pass killed by the timeout still keeps the postings it already fetched (stored one commit per company; a later scan tags them through `classify_untagged`), but loses that pass's alerts and its history and outcome lines. The database and the daily LLM budget file (`logs/llm_usage.json`) are shared.
 - **Pause the worker**: `crontab -l | sed '/^# BEGIN jobhunt-v2/,/^# END jobhunt-v2/{/^[*0-9]/s/^/#PAUSED /;}' | crontab -`
   comments the job lines (markers stay). Re-running `worker-setup.sh` restores them. A running scan finishes
   (or is killed by `timeout 1800`).
@@ -290,6 +290,7 @@ and clears the entry. Scan history keeps the evidence (`failures[host].cf_mitiga
   block, not a limit). A halted company's postings are missed until you resume it; Simplify may still list them.
 - Scans keep hitting the deadline (`deadline_hit` in the dashboard): raise `max_workers` (hosts differ) or lower
   the delays only if the Hosts table shows zero 429s. Keep `scan_deadline_seconds` below `timeout 1800`
+  and `ats_scan_deadline_seconds` below `timeout 3300` with margin for in-flight fetches, classification and delivery
   (and below `schedule.max_run_seconds` minus 2 min if that watchdog is on; the scan clamps itself).
 
 ## 10. LLM tie-break for ambiguous titles (optional)

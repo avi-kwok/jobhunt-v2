@@ -240,7 +240,7 @@ from the PGDG apt repo (`PG_CLIENT_VERSION` overrides; its major must be >= the 
 
 Two scan processes run side by side. The 30-minute scan skips every ATS listed in
 `politeness.separate_ats` (Workday); the hourly `scan --ats workday` fetches only those, so Workday's slow, paced pass
-never delays other alerts (it has no scan deadline; its cron `timeout 3300` bounds it). Shared: the database (each delivery is claimed atomically per subscriber and posting) and
+never delays other alerts (it stops starting companies at `politeness.ats_scan_deadline_seconds`, 2400 s, which leaves margin inside its cron `timeout 3300`, though an in-flight company is not time-bounded). Shared: the database (each delivery is claimed atomically per subscriber and posting) and
 the daily LLM budget file `logs/llm_usage.json`. Not shared: the state folder. `JOBHUNT_LOGS_DIR` sets it (default
 `logs`); the lane uses `logs/workday` for `last_run.json`, `scan_history.jsonl`, halts, strikes, caution and its own
 log, and `scan --ats NAME` refuses to run unless the folder is `logs/NAME`. The daily heartbeat (main process) reads

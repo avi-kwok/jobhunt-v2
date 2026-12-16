@@ -23,7 +23,7 @@ from . import crypto, health, llm_tiebreak, pipeline, scheduler, security, webho
 from .budget import BudgetExceeded, BudgetGuard  # tailor + `budget` command only
 from .classify import Classification, classify
 from .config import load_config
-from .models import Job, LLMTiebreakConfig
+from .models import Job, LLMTiebreakConfig, PolitenessConfig
 from .notifier import DiscordHTTPError, DiscordNotifier
 from .watchdog import start_watchdog
 
@@ -403,20 +403,23 @@ def scan(
     errors: list[str] = []
     report = scheduler.ScanReport()
     # The scan's own clock starts at process start (incl. jitter); stay inside the watchdog too.
+    # Deadline semantics: a positive value is a soft deadline; 0 means no deadline for that scan kind
+    # (the scheduler treats 0 and None alike). A lane scan always hands ingest an explicit value, so it
+    # never falls back to scan_deadline_seconds; an exhausted deadline stays a tiny positive one.
     deadline = pol.scan_deadline_seconds if pol else None
     if cfg.schedule and cfg.schedule.max_run_seconds > 0:
         deadline = min(deadline or 1e9, max(30.0, cfg.schedule.max_run_seconds - 120.0))
     if ats is not None:
-        deadline = None  # own process and lock: the cron `timeout` is its only bound
+        deadline = (pol or PolitenessConfig()).ats_scan_deadline_seconds  # lane: own process and lock, longer cron `timeout`
     if deadline:
-        deadline = max(0.0, deadline - (time.monotonic() - scan_t0))
+        deadline = max(0.001, deadline - (time.monotonic() - scan_t0))
     log = lambda msg: console.print(msg, markup=False, highlight=False)  # noqa: E731
     totals = {"sent": 0, "failed": 0, "dry": 0, "disabled": 0}
 
     conn = v2db.connect(db_path)
     try:
         new_jobs = pipeline.ingest(
-            cfg, conn, errors, resolved, report=report, deadline_seconds=deadline or None
+            cfg, conn, errors, resolved, report=report, deadline_seconds=deadline if ats is not None else deadline or None
         )
         _challenge_followup(report, halted, cfg.politeness.challenge_window)
         _rate_limit_followup(report, resolved, halted)

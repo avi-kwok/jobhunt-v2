@@ -158,6 +158,8 @@ class PolitenessConfig(BaseModel):
     per_host_concurrency: int = 2
     # stop starting new companies after this many seconds; the rest are deferred to the next scan
     scan_deadline_seconds: float = 1500.0
+    # the same, for a scan started with --ats (its own cron timeout is longer)
+    ats_scan_deadline_seconds: float = 2400.0
     # consecutive 429/403 answers from one host that trip its breaker (rest of its companies deferred)
     breaker_threshold: int = 3
     # when this many of the last `challenge_window` finished companies of one ATS ended in a
