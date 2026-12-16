@@ -49,7 +49,7 @@ def _merge_resolved(
             continue
         for field in ("ats", "slug", "tenant", "wd", "site", "host", "workday_facets",
                       "workday_search_terms", "workday_applied_facets", "workday_extra_sites",
-                      "eightfold_mode",
+                      "eightfold_mode", "avature_filter",
                       "covered_by", "added"):
             if entry.get(field) is not None:
                 setattr(target, field, entry[field])

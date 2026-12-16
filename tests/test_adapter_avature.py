@@ -130,3 +130,145 @@ def test_http_error_propagates():
 def test_needs_host():
     with pytest.raises(ValueError):
         _adapter().fetch(CompanyConfig(name="X", ats="avature"))
+
+
+SYN = "https://synopsys.avature.net/careers/SearchJobs"
+
+
+def _syn(avature_filter="2784=7189"):
+    return CompanyConfig(name="Synopsys", ats="avature", host="synopsys.avature.net",
+                         avature_filter=avature_filter)
+
+
+def _by_offset(pages):
+    def side(request):
+        return _page(pages.get(request.url.params.get("jobOffset"), "empty.html"))
+    return respx.get(SYN).mock(side_effect=side)
+
+
+_ALL = {str(o): f"synopsys_filter_{o}.html" for o in (0, 6, 12, 18, 24, 30)}
+
+
+@respx.mock
+def test_filter_pages_to_total_without_search_term():
+    route = _by_offset(_ALL)
+    jobs = _adapter().fetch(_syn())
+    # 35 reported, 34 parsed (one card has no title/link); stops at the total, no 7th request
+    assert route.call_count == 6
+    assert len(jobs) == 34 and len({j.external_id for j in jobs}) == 34
+    for call in route.calls:
+        q = call.request.url.params
+        assert q["2784"] == "7189" and q["listFilterMode"] == "1" and "search" not in q
+    assert [c.request.url.params["jobOffset"] for c in route.calls] == ["0", "6", "12", "18", "24", "30"]
+    # no title rule: apprenticeship / placement titles are kept
+    assert {"19778", "19777", "20043"} <= {j.external_id for j in jobs}
+
+
+@respx.mock
+def test_filter_stops_on_empty_page():
+    route = _by_offset({"0": "synopsys_filter_0.html"})  # no total match needed: page 2 is empty
+    jobs = _adapter().fetch(_syn())
+    assert route.call_count == 2 and len(jobs) == 6
+
+
+@respx.mock
+def test_filter_zero_cards_raises():
+    _by_offset({})
+    with pytest.raises(ValueError, match="no cards"):
+        _adapter().fetch(_syn())
+
+
+@respx.mock
+def test_filter_total_over_cap_raises_on_first_page(monkeypatch):
+    monkeypatch.setattr(avature, "FILTER_MAX_PAGES", 5)  # 35 reported > 5 pages of 6
+    route = _by_offset(_ALL)
+    with pytest.raises(ValueError, match="cap"):
+        _adapter().fetch(_syn())
+    assert route.call_count == 1
+
+
+@respx.mock
+def test_filter_cap_reached_raises(monkeypatch):
+    monkeypatch.setattr(avature, "FILTER_MAX_PAGES", 3)
+    text = (FIX / "synopsys_filter_0.html").read_text().replace(" of 35 results", "")
+    route = respx.get(SYN).mock(return_value=httpx.Response(200, text=text))
+    with pytest.raises(ValueError, match="cap"):
+        _adapter().fetch(_syn())
+    assert route.call_count == 3
+
+
+@respx.mock
+def test_filter_cards_without_jobs_raises():
+    card = '<article class="article"><h3>No link here</h3></article>'
+    respx.get(SYN).mock(side_effect=lambda r: httpx.Response(
+        200, text=f"<html>{card}</html>" if r.url.params["jobOffset"] == "0" else "<html></html>"))
+    with pytest.raises(ValueError, match="unexpected Avature page"):
+        _adapter().fetch(_syn())
+
+
+@respx.mock
+def test_filter_union_with_one_empty_filter():
+    def side(request):
+        if request.url.params["2784"] == "7192":
+            return _page("synopsys_filter_empty.html")
+        return _page(_ALL.get(request.url.params["jobOffset"], "empty.html"))
+    route = respx.get(SYN).mock(side_effect=side)
+    jobs = _adapter().fetch(_syn(avature_filter="2784=7189,2784=7192"))
+    assert route.call_count == 7 and len(jobs) == 34
+    assert [c.request.url.params["2784"] for c in route.calls] == ["7189"] * 6 + ["7192"]
+
+
+@respx.mock
+def test_filter_empty_page_with_placeholder_article_ends_after_one_request():
+    def side(request):
+        if request.url.params["2784"] == "7192":
+            return _page("synopsys_filter_empty.html")
+        return _page(_ALL.get(request.url.params["jobOffset"], "empty.html"))
+    route = respx.get(SYN).mock(side_effect=side)
+    jobs = _adapter().fetch(_syn(avature_filter="2784=7189,2784=7192"))
+    assert route.call_count == 7 and len(jobs) == 34
+    assert [c.request.url.params["jobOffset"] for c in route.calls[-2:]] == ["30", "0"]
+
+
+@respx.mock
+def test_filter_linkless_card_does_not_end_paging():
+    # page 30 holds 5 cards, one (id 19632) with no title or job link; no total, so only the offset moves
+    text = (FIX / "synopsys_filter_30.html").read_text().replace(" of 35 results", "")
+    route = respx.get(SYN).mock(side_effect=lambda r: httpx.Response(200, text=text) if r.url.params["jobOffset"] == "0"
+                                else _page("synopsys_filter_6.html"))
+    jobs = _adapter().fetch(_syn())
+    assert [c.request.url.params["jobOffset"] for c in route.calls[:2]] == ["0", "5"]
+    assert "19632" not in {j.external_id for j in jobs} and len(jobs) > 4
+
+
+@respx.mock
+def test_filter_merges_by_posting_id():
+    _by_offset({"0": "synopsys_filter_0.html"})
+    jobs = _adapter().fetch(_syn(avature_filter="2784=7189,2784=7192"))
+    assert len(jobs) == 6  # same cards from both filters, one per id
+
+
+@respx.mock
+def test_filter_all_empty_raises():
+    route = respx.get(SYN).mock(return_value=_page("synopsys_filter_empty.html"))
+    with pytest.raises(ValueError, match="no cards"):
+        _adapter().fetch(_syn(avature_filter="2784=7189,2784=7192"))
+    assert route.call_count == 2
+
+
+@respx.mock
+def test_filter_job_matches_term_path():
+    _by_offset({"0": "synopsys_filter_0.html", "6": "synopsys_filter_6.html"})
+    f = next(j for j in _adapter().fetch(_syn()) if j.external_id == "19350")
+    respx.clear()
+    respx.get(SYN).mock(return_value=_page("synopsys_term.html"))
+    plain = CompanyConfig(name="Synopsys", ats="avature", host="synopsys.avature.net")
+    t = next(j for j in _adapter().fetch(plain) if j.external_id == "19350")
+    assert f == t and f.uid == "avature:Synopsys:19350"
+
+
+@respx.mock
+def test_no_filter_still_uses_term_searches():
+    route = respx.get(SYN).mock(return_value=_page("empty.html"))
+    _adapter().fetch(CompanyConfig(name="Synopsys", ats="avature", host="synopsys.avature.net"))
+    assert [c.request.url.params["search"] for c in route.calls] == list(avature.TERMS)

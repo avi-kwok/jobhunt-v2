@@ -58,6 +58,9 @@ class CompanyConfig(BaseModel):
     # eightfold: pin the search endpoint ("pcsx" | "legacy") instead of probing pcsx first;
     # for tenants whose pcsx endpoint is known to answer 403.
     eightfold_mode: str | None = None
+    # avature: comma-separated "<facet>=<value>" server-side list filters (Synopsys
+    # "2784=7189,2784=7192", Hire Type = Intern and Subsidiary Intern), paged in place of the term searches.
+    avature_filter: str | None = None
     # Subsidiary whose postings already arrive under this parent company's board.
     # Counted as covered (not unresolved) and never fetched on its own.
     covered_by: str | None = None

@@ -1204,6 +1204,7 @@ companies:
   priority: 4
   ats: avature
   host: synopsys.avature.net
+  avature_filter: 2784=7189,2784=7192  # Hire Type = Intern, Subsidiary Intern; lists the whole intern board, not the term search
 - name: Klarna
   priority: 3
   ats: deel

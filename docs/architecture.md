@@ -104,6 +104,15 @@ Each scan also appends one line to `logs/company_outcomes.jsonl` (14 days kept):
   `freshness_minutes` window applies (a row first seen more than 36 h after Simplify listed it is
   stored as stale, never alerted). Exactly-midnight UTC values are date-only: `posted_at` stays
   None and freshness comes from first-seen. Alerts show the listing time "via SimplifyJobs".
+- **Avature filter.** By default the avature adapter runs term searches (`intern`, `co-op`, ...) and
+  stops paging at the first page with no intern-like title, which reads a drifting slice of a large
+  board. A company with `avature_filter: <facet>=<value>[,<facet>=<value>...]` in companies.resolved.yaml
+  (Synopsys: `2784=7189,2784=7192`, Hire Type = Intern and Subsidiary Intern) instead pages each
+  server-side list by offset to its reported total, merges them by posting id, and runs no title
+  rule or term searches. A filter with no cards is normal; it raises when all filters together
+  have no cards, when cards parse into no job, when a reported total cannot fit under the page cap
+  (checked on the first page), or when the cap is reached, so an ignored filter or changed facet id
+  stores nothing and shows in the per-company outcome. Postings keep the same ids and uids as the term path.
 - **Date-only timestamps elsewhere.** Many adapters only get a posting date (Amazon, IBM, Oracle
   HCM, SuccessFactors, Phenom, Radancy, Workable, Avature, BambooHR, most Eightfold tenants), stored
   as midnight UTC. `matcher.is_fresh` treats an exactly-midnight UTC `posted_at` as the whole day:
