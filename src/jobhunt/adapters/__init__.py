@@ -6,10 +6,10 @@ from .base import Adapter, get_adapter, register, registered_ats  # noqa: F401
 from . import greenhouse, lever, ashby, workday, amazon  # noqa: F401,E402
 from . import (  # noqa: F401,E402
     apple, aptiv, avature, balyasny, bamboohr, calian, clinch, deel, descartes, deshaw,
-    digitalrecruiters, dynatrace, eightfold, epic, gem, ibm, icims, jazzhr, jobvite, kula,
-    njoyn, oraclehcm, paradox, phenom, pinpoint, radancy, recruitee, rentec, rippling,
-    smartrecruiters, smartrecruiters_careers, successfactors, successfactors_sitemap,
-    symbotic, thrivehealth, simplify, workable,
+    digitalrecruiters, dynatrace, eightfold, epic, gem, humi, ibm, icims, jazzhr, jobvite, kula,
+    lucidvision, njoyn, oneqbit, oraclehcm, paradox, phenom, pinpoint, radancy, recruitee, rentec, rippling,
+    shopify, smartrecruiters, smartrecruiters_careers, successfactors, successfactors_sitemap,
+    symbotic, teamtailor, thrivehealth, simplify, workable,
 )
 
 __all__ = ["Adapter", "get_adapter", "register", "registered_ats"]

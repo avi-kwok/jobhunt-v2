@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:tt="https://teamtailor.com/locations">
+  <channel>
+    <title>Vention</title>
+    <description>Current job openings</description>
+    <link>https://vention.na.teamtailor.com/jobs</link>
+    <item>
+      <title>Deployment Specialist / Spécialiste en déploiement</title>
+      <description>&lt;p&gt;&lt;strong&gt;Company Description&lt;/strong&gt;&lt;/p&gt;</description>
+      <pubDate>Fri, 18 Dec 2026 15:17:28 -0500</pubDate>
+      <link>https://vention.na.teamtailor.com/jobs/762528-deployment-specialist-specialiste-en-deploiement</link>
+      <remoteStatus>none</remoteStatus>
+      <guid>e12f499a-1555-4755-a364-479229f2b626</guid>
+      <tt:locations>
+        <tt:location>
+          <tt:name>Lachine</tt:name>
+          <tt:address>2200 52e Avenue</tt:address>
+          <tt:zip>H8T 2Y3</tt:zip>
+          <tt:city>Montreal</tt:city>
+          <tt:country>Canada</tt:country>
+        </tt:location>
+      </tt:locations>
+      <tt:department>Client Engineering</tt:department>
+      <tt:role/>
+    </item>
+    <item>
+      <title>Senior Application Engineer - Robotics / Ingénieur(e) d’applications principal(e) – Robotique</title>
+      <description>&lt;p&gt;&lt;strong&gt;Company Description&lt;/strong&gt;&lt;/p&gt;</description>
+      <pubDate>Tue, 21 Jul 2026 13:16:52 -0400</pubDate>
+      <link>https://vention.na.teamtailor.com/jobs/664946-senior-application-engineer-robotics-ingenieur-e-d-applications-principal-e-robotique</link>
+      <remoteStatus>none</remoteStatus>
+      <guid>230c56d4-342c-4d5e-a466-dc478916d636</guid>
+      <tt:locations>
+        <tt:location>
+          <tt:name>Detroit</tt:name>
+          <tt:address/>
+          <tt:zip/>
+          <tt:city>Detroit</tt:city>
+          <tt:country>United States</tt:country>
+        </tt:location>
+        <tt:location>
+          <tt:name>Montreal</tt:name>
+          <tt:address>4767 Rue Dagenais</tt:address>
+          <tt:zip>H4C 1L8</tt:zip>
+          <tt:city>Montréal</tt:city>
+          <tt:country>Canada</tt:country>
+        </tt:location>
+      </tt:locations>
+      <tt:department>Client Engineering</tt:department>
+      <tt:role/>
+    </item>
+    <item>
+      <title>Supply Chain Business Partner (m/w/d)</title>
+      <description>&lt;p&gt;&lt;strong&gt;Company Description&lt;/strong&gt;&lt;/p&gt;</description>
+      <pubDate>Fri, 18 Dec 2026 14:59:18 -0500</pubDate>
+      <link>https://vention.na.teamtailor.com/jobs/762512-supply-chain-business-partner-m-w-d</link>
+      <remoteStatus>none</remoteStatus>
+      <guid>e066149d-b3e5-4b00-939b-0aaabe1c2341</guid>
+      <tt:locations>
+        <tt:location>
+          <tt:name>Munich</tt:name>
+          <tt:address>Taxetstraße 1</tt:address>
+          <tt:zip>85551</tt:zip>
+          <tt:city>Kirchheim bei München</tt:city>
+          <tt:country>Germany</tt:country>
+        </tt:location>
+      </tt:locations>
+      <tt:department>Operations</tt:department>
+      <tt:role/>
+    </item>
+  </channel>
+</rss>

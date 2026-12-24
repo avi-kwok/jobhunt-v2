@@ -38,6 +38,7 @@ _FIXED_HOSTS = {
     "epic": "careers.epic.com",
     "rentec": "www.rentec.com",
     "balyasny": "bambusdev.my.site.com",
+    "shopify": "www.shopify.com",
 }
 
 # Per-tenant subdomain ATSes: requests (and so STATS) go to <slug>.<domain>, so the
