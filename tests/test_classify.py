@@ -20,8 +20,8 @@ def cls(title, location=None, description=None, company="X"):
 
 
 def test_rules_version():
-    assert RULES_VERSION == 5
-    assert cls("Software Engineer Intern").rules_version == 5
+    assert RULES_VERSION == 6
+    assert cls("Software Engineer Intern").rules_version == 6
 
 
 @pytest.mark.parametrize(
@@ -463,3 +463,177 @@ def test_cyber_security_spellings(title):
 ])
 def test_state_codes_that_are_also_country_codes(location, countries):
     assert cls("Software Engineer Intern", location).countries == countries
+
+
+# ---- every country, and place names that collide with one ----
+
+# ISO 3166 short names missing from the original list (US territories left out on purpose)
+_OTHER_COUNTRIES = """Andorra|United Arab Emirates|Afghanistan|Antigua and Barbuda|Anguilla
+Albania|Armenia|Angola|Antarctica|Austria|Aruba|Azerbaijan|Bosnia and Herzegovina|Barbados
+Bangladesh|Belgium|Burkina Faso|Bulgaria|Bahrain|Burundi|Benin|Saint Barthelemy|Bermuda|Brunei
+Bolivia|Caribbean Netherlands|Bahamas|Bhutan|Bouvet Island|Botswana|Belarus|Belize
+Cocos Islands|DR Congo|Central African Republic|Congo|Côte d'Ivoire|Ivory Coast|Cook Islands
+Cameroon|Costa Rica|Cuba|Cape Verde|Cabo Verde|Curaçao|Christmas Island|Cyprus|Czech Republic
+Czechia|Djibouti|Dominica|Dominican Republic|Algeria|Ecuador|Estonia|Western Sahara|Eritrea
+Ethiopia|Fiji|Falkland Islands|Micronesia|Faroe Islands|Gabon|Great Britain|Wales|Grenada
+French Guiana|Guernsey|Ghana|Gibraltar|Greenland|Gambia|Guinea|Guadeloupe|Equatorial Guinea
+Greece|Guatemala|Guinea-Bissau|Guyana|Heard Island|Honduras|Croatia|Haiti|Hungary|Indonesia
+Isle of Man|British Indian Ocean Territory|Iraq|Iran|Iceland|Jersey|Jamaica|Jordan|Kyrgyzstan
+Cambodia|Kiribati|Comoros|Saint Kitts and Nevis|Kuwait|Cayman Islands|Kazakhstan|Laos|Lebanon
+Saint Lucia|Liechtenstein|Sri Lanka|Liberia|Lesotho|Lithuania|Luxembourg|Latvia|Libya|Morocco
+Monaco|Moldova|Montenegro|Saint Martin|Madagascar|Marshall Islands|North Macedonia|Mali|Myanmar
+Burma|Mongolia|Macau|Macao|Martinique|Mauritania|Montserrat|Malta|Mauritius|Maldives|Malawi
+Malaysia|Mozambique|Namibia|New Caledonia|Niger|Norfolk Island|Nicaragua|Nepal|Nauru|Niue|Oman
+Panama|Peru|French Polynesia|Papua New Guinea|Saint Pierre and Miquelon|Pitcairn|Palestine|Palau
+Paraguay|Qatar|Réunion|Serbia|Russia|Rwanda|Saudi Arabia|Solomon Islands|Seychelles|Sudan
+Saint Helena|Slovenia|Svalbard|Slovakia|Sierra Leone|San Marino|Senegal|Somalia|Suriname
+South Sudan|Sao Tome and Principe|El Salvador|Sint Maarten|Syria|Eswatini|Swaziland
+Turks and Caicos|Chad|French Southern Territories|Togo|Thailand|Tajikistan|Tokelau|East Timor
+Timor-Leste|Turkmenistan|Tunisia|Tonga|Trinidad and Tobago|Tuvalu|Tanzania|Türkiye|Uganda
+Uruguay|Uzbekistan|Vatican City|Saint Vincent|Venezuela|Vanuatu|Wallis and Futuna|Yemen|Mayotte
+Zambia|Zimbabwe|Viet Nam|St Barthelemy|Saint Barthélemy|Cocos (Keeling) Islands
+Central African Rep.|St Lucia|St. Lucia|St Martin|St. Helena|St Vincent|St Maarten|Åland Islands
+Samoa|Russian Federation|Syrian Arab Republic|Turkiye|Kyrgyz Republic
+Slovak Republic""".replace("\n", "|").split("|")
+
+
+@pytest.mark.parametrize("country", _OTHER_COUNTRIES)
+def test_country_only_abroad_is_rejected(country):
+    for loc in (f"Remote - {country}", f"{country} (Remote)", f"Capital City, {country}"):
+        assert not cls("Software Engineer Intern", loc).eligible, loc
+
+
+@pytest.mark.parametrize("location,countries", [
+    # US towns and states that share a name with a country
+    ("Lebanon, NH", ["US"]), ("NH - Lebanon", ["US"]), ("Lebanon, OR", ["US"]),
+    ("Jersey City, NJ", ["US"]), ("Jersey City, NJ (Remote)", ["US"]), ("Jersey City (Remote)", []),
+    ("Newark, New Jersey", ["US"]), ("Santa Fe, New Mexico (Remote)", ["US"]),
+    ("Peru, IN", ["US"]), ("Cuba, NM", ["US"]), ("Jordan, MN", ["US"]), ("Panama City, FL", ["US"]),
+    ("Belgium, WI", ["US"]), ("Malta, NY", ["US"]), ("Jamaica, NY", ["US"]),
+    ("North Wales, PA", ["US"]), ("New Britain, CT", ["US"]), ("Atlanta, Georgia", ["US"]),
+    ("West Jordan, Utah", ["US"]), ("Greece, NY", ["US"]), ("Holland, MI", ["US"]),
+    # the same for names that were already on the list
+    ("Mexico, MO", ["US"]), ("China Grove, NC", ["US"]), ("Poland, OH", ["US"]),
+    ("Denmark, WI", ["US"]), ("Norway, ME", ["US"]), ("Italy, TX (Remote)", ["US"]),
+    ("Egypt, PA | Berlin, Germany", ["US"]),
+    # state codes left out of _US_CODES: remote, no country found, still not abroad
+    ("Lebanon, OR (Remote)", []), ("Remote - Peru, IN", []), ("OK - Panama (Remote)", []),
+    ("Trinidad, CO (Remote)", []), ("St. Helena, CA", ["US"]),
+    # multi-word US towns, written without a state
+    ("South Jordan (Remote)", []), ("West Jordan (Remote)", []), ("New Britain (Remote)", []),
+    ("American Samoa (Remote)", []),
+])
+def test_places_named_like_countries_are_not_lost(location, countries):
+    c = cls("Software Engineer Intern", location)
+    assert c.eligible and c.countries == countries
+
+
+@pytest.mark.parametrize("location", [
+    "Kuala Lumpur, MY", "Tunis, TN, Tunisia", "Manama, SA, Bahrain", "Mexico City, MX",
+    "Monterrey, NL, Mexico", "Tijuana, BC, Mexico", "Sofia, Bulgaria | Brussels, Belgium",
+    "Dubai, DU, United Arab Emirates | Luxembourg, Luxembourg",
+    "United Arab Emirates (Remote) | Belgium (Remote)",
+])
+def test_location_lists_only_abroad_are_rejected(location):
+    assert not cls("Software Engineer Intern", location).eligible
+
+
+@pytest.mark.parametrize("location,countries", [
+    ("Brussels, Belgium | Toronto, ONT, Canada", ["CA"]),
+    ("Sofia, Bulgaria | Austin, TX, United States", ["US"]),
+    ("Belgium (Remote) | Canada (Remote)", ["CA"]),
+    ("London, United Kingdom | Boulder, CO", ["US"]),
+    ("Berlin, Germany | Wilmington, DE | Waterloo, ON", ["CA", "US"]),
+    ("Toronto, ONT, Canada | Calgary, AB, Canada", ["CA"]),
+])
+def test_location_lists_with_any_canada_or_us_place_pass(location, countries):
+    c = cls("Software Engineer Intern", location)
+    assert c.eligible and c.countries == countries
+
+
+# ---- Canada/US places listed beside foreign ones ----
+
+@pytest.mark.parametrize("location,countries", [
+    ("Remote - US, Costa Rica", ["US"]), ("Remote - US or Uruguay", ["US"]),
+    ("US or Costa Rica", ["US"]), ("Remote - US / Poland", ["US"]),
+    ("NY or Luxembourg (Remote)", ["US"]), ("Berlin, Germany / Austin, TX", ["US"]),
+    ("Remote - Canada, US, Costa Rica", ["CA", "US"]),
+])
+def test_us_named_beside_a_foreign_country(location, countries):
+    c = cls("Software Engineer Intern", location)
+    assert c.eligible and c.countries == countries
+
+
+@pytest.mark.parametrize("location", [
+    "Remote - Americas | Remote - APAC", "Remote - EMEA | Remote - Americas",
+    "Remote - Americas; Remote - EMEA",
+])
+def test_one_remote_part_that_is_not_foreign_passes(location):
+    c = cls("Software Engineer Intern", location)
+    assert c.eligible and c.countries == []
+
+
+@pytest.mark.parametrize("location", [
+    "Remote - APAC", "Remote - United Kingdom | Remote - Ireland", "London, UK | Berlin (Remote), Germany",
+    "London, UK | Remote", "Remote - Europe | Remote",  # a bare "Remote" says nothing about where
+])
+def test_only_foreign_remote_parts_are_rejected(location):
+    assert not cls("Software Engineer Intern", location).eligible
+
+
+@pytest.mark.parametrize("location", [
+    "Pakenham, Victoria, Australia", "Sydney, New South Wales, Australia | Melbourne, Victoria, Australia",
+    "Waterloo, Belgium", "Waterloo, Belgium (Remote)", "Halifax, England", "San Jose, Costa Rica",
+    "Durham, England", "Boston, England",
+])
+def test_tier_city_names_abroad_are_not_canada_or_us(location):
+    c = cls("Software Engineer Intern", location)
+    assert not c.eligible and c.countries == [] and c.cities == []
+
+
+@pytest.mark.parametrize("location,countries", [
+    ("Victoria, BC", ["CA"]), ("Waterloo, ON", ["CA"]), ("San Jose, CA", ["US"]),
+    ("Durham, NC", ["US"]), ("Boston, MA | Boston, England", ["US"]),
+    ("Toronto or London, UK", ["CA"]), ("Atlanta, Georgia", ["US"]),
+])
+def test_tier_city_names_at_home_still_count(location, countries):
+    c = cls("Software Engineer Intern", location)
+    assert c.eligible and c.countries == countries
+
+
+def test_software_dev_engineer_is_a_role():
+    assert cls("2027 Software Dev Engineer Intern", "Vancouver, BC").eligible
+
+
+@pytest.mark.parametrize("location", [
+    "Berlin, Germany | Fully Remote", "London, UK | 100% Remote", "Bengaluru, India; Hybrid Remote",
+    "Mexico City, Mexico | Remote (Hybrid)", "Remote - India (US hours)",
+    "Remote - Europe (US hours overlap)", "Remote - India (U.S. time zone)",
+    "Remote - India, US shift", "Remote - India (US Timezones)",
+])
+def test_remote_beside_a_foreign_place_without_a_home_scope(location):
+    assert not cls("Software Engineer Intern", location).eligible
+
+
+@pytest.mark.parametrize("location", [
+    "Remote - Americas | Remote - APAC", "Remote - APAC | Remote - Americas",
+    "Berlin, Germany | Remote - North America", "Berlin, Germany | Remote - Worldwide",
+    "Remote - EMEA; Global Remote", "London, UK | Remote, Anywhere", "Remote (US hours)",
+])
+def test_home_scope_remote_passes(location):
+    assert cls("Software Engineer Intern", location).eligible
+
+
+@pytest.mark.parametrize("location", [
+    "Toronto, ONT", "Ottawa, Ont.", "Charlottetown, PEI", "Regina, Sask.", "Mississauga",
+    "Coquitlam", "GTA", "GTA (Remote)",
+])
+def test_canada_spellings(location):
+    assert cls("Software Engineer Intern", location).countries == ["CA"]
+
+
+@pytest.mark.parametrize("location", [
+    "Vermont", "Pei Wei Plaza, TX", "Fremont, CA", "SPEI Campus, TX", "Ontology Lab, TX",
+])
+def test_canada_spellings_do_not_match_inside_words(location):
+    assert "CA" not in cls("Software Engineer Intern", location).countries

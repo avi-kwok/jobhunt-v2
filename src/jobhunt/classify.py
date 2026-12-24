@@ -27,7 +27,7 @@ from .llm_tiebreak import LLM_TAG, REJECT_PREFIX, Verdict
 from .matcher import _is_remote, _is_unresolved_location
 from .models import Criteria, Job
 
-RULES_VERSION = 5
+RULES_VERSION = 6
 REJECT_MAX = 160
 
 # ---- term lists -----------------------------------------------------------
@@ -38,6 +38,7 @@ EXTRA_SWE_TERMS = [
     "ios", "android", "embedded", "firmware",
     "machine learning engineer", "ml engineer", "data engineer", "security engineer",
     "front end engineer", "frontend engineer",
+    "software dev engineer",
     # "cyber security" / "cyber-security" (the term regex makes separators interchangeable)
     "cyber security",
 ]
@@ -266,7 +267,7 @@ def years_required(description: str | None) -> int | None:
 _CA_NAMES = [
     "alberta", "british columbia", "manitoba", "new brunswick", "newfoundland", "labrador",
     "nova scotia", "ontario", "prince edward island", "quebec", "québec", "saskatchewan",
-    "yukon", "northwest territories", "nunavut", "canada",
+    "yukon", "northwest territories", "nunavut", "canada", "mississauga", "coquitlam",
 ]
 # NL (Netherlands) and PE (Peru) collide with country codes -> omitted.
 _CA_CODES = {"AB", "BC", "MB", "NB", "NS", "ON", "QC", "SK", "YT", "NT", "NU"}
@@ -295,6 +296,43 @@ _FOREIGN_NAMES = [
     "emea", "apac", "latam", "europe", "asia", "korea", "taiwan", "hong kong", "philippines",
     "vietnam", "pakistan", "argentina", "colombia", "chile", "portugal", "romania", "ukraine",
     "turkey", "egypt", "nigeria", "kenya", "south africa", "new zealand", "dubai", "uae",
+    "united arab emirates", "afghanistan", "antigua", "barbuda", "anguilla", "albania",
+    "armenia", "antarctica", "austria", "aruba", "azerbaijan", "bosnia", "herzegovina",
+    "barbados", "bangladesh", "burkina faso", "bulgaria", "bahrain", "burundi", "benin",
+    "saint barthelemy", "brunei", "bahamas", "bhutan", "bouvet", "botswana", "belarus",
+    "belize", "cocos islands", "congo", "central african republic", "ivoire", "ivory coast",
+    "cook islands", "cameroon", "costa rica", "cape verde", "cabo verde", "curaçao",
+    "curacao", "christmas island", "cyprus", "czech", "czechia", "djibouti", "dominica",
+    "dominican republic", "algeria", "ecuador", "estonia", "western sahara", "eritrea",
+    "ethiopia", "fiji", "falkland", "micronesia", "faroe", "gabon", "french guiana",
+    "ghana", "gambia", "guinea", "guatemala", "guyana", "heard island", "honduras",
+    "croatia", "haiti", "hungary", "indonesia", "isle of man", "british indian ocean",
+    "iraq", "iran", "iceland", "kyrgyzstan", "cambodia", "kiribati", "comoros", "kitts",
+    "kuwait", "cayman islands", "kazakhstan", "laos", "saint lucia", "st. lucia",
+    "liechtenstein", "sri lanka", "liberia", "lesotho", "lithuania", "luxembourg", "latvia",
+    "libya", "monaco", "moldova", "montenegro", "madagascar", "marshall islands", "mali",
+    "myanmar", "burma", "mongolia", "macau", "macao", "martinique", "mauritania",
+    "montserrat", "mauritius", "maldives", "malawi", "malaysia", "mozambique", "namibia",
+    "new caledonia", "niger", "norfolk island", "nicaragua", "nepal", "nauru", "niue",
+    "oman", "french polynesia", "miquelon", "palau", "paraguay", "qatar", "serbia",
+    "russia", "rwanda", "saudi", "solomon islands", "seychelles", "sudan", "slovenia",
+    "svalbard", "slovakia", "sierra leone", "senegal", "somalia", "suriname", "sao tome",
+    "são tomé", "salvador", "sint maarten", "syria", "eswatini", "swaziland", "caicos",
+    "chad", "french southern", "togo", "thailand", "tajikistan", "tokelau", "timor",
+    "turkmenistan", "tunisia", "tonga", "tobago", "tuvalu", "tanzania", "türkiye",
+    "uganda", "uruguay", "uzbekistan", "vatican", "venezuela", "vanuatu", "futuna",
+    "yemen", "mayotte", "zambia", "zimbabwe", "viet nam",
+    "barthelemy", "barthélemy", "cocos", "central african", "st lucia", "maarten", "åland",
+    "russian federation", "syrian", "turkiye", "kyrgyz", "slovak",
+]
+# also parts of US/CA place names (Lebanon NH), so they only block the bare-"Remote" pass
+_SHARED_NAMES = [
+    "andorra", "angola", "belgium", "bermuda", "bolivia", "cuba", "georgia",
+    "gibraltar", "greece", "greenland", "grenada", "guadeloupe", "guernsey", "jamaica",
+    "lebanon", "malta", "macedonia", "morocco", "nevis", "palestine", "panama",
+    "peru", "pitcairn", "reunion", "réunion", "saint helena", "saint martin",
+    "saint vincent", "st helena", "st. helena", "st martin", "st. martin", "st vincent",
+    "st. vincent", "san marino", "trinidad", "wales",
 ]
 _CA_NAME_RE = _any_re(_CA_NAMES)
 _US_NAME_RE = re.compile(
@@ -302,7 +340,24 @@ _US_NAME_RE = re.compile(
 )
 _BOTH_RE = _any_re(_BOTH_NAMES)
 _FOREIGN_RE = _any_re(_FOREIGN_NAMES)
+_SHARED_RE = re.compile(
+    "|".join([_term_re(n) for n in _SHARED_NAMES] + [
+        r"\bjersey\b(?!\s+city)",
+        r"(?<!south )(?<!west )\bjordan\b",
+        r"(?<!new )\bbritain\b",
+        r"(?<!american )\bsamoa\b",
+    ]),
+    re.IGNORECASE,
+)
 _UK_TOKEN_RE = re.compile(r"\bUK\b")
+_CA_ABBR_RE = re.compile(r"\b(?:ONT|Ont\.|PEI|Sask\.|GTA)(?!\w)")
+_US_HOURS_RE = re.compile(r"(?:\bUS\b|\bU\.S\.)[\s\-]*(?i:hours?|shifts?|time(?:[\s\-]*zones?)?)\b")
+_HOME_SCOPE_RE = re.compile(r"\b(?:americas|north\s+america|worldwide|global|anywhere)\b", re.IGNORECASE)
+_SHARED_COUNTRY_RE = re.compile(
+    r",\s*(?:" + "|".join(_term_re(n) for n in _SHARED_NAMES if n != "georgia")
+    + r")\s*(?:\([^)]*\)\s*)?$",
+    re.IGNORECASE,
+)
 _CODE_RE = re.compile(r"\b[A-Z]{2}\b")
 # A "City, ST[ ZIP]" segment (whole location or one ';'-separated part) ending in one
 # of the omitted codes above is a US state ("Littleton, CO", "Longmont, CO 80501",
@@ -310,6 +365,8 @@ _CODE_RE = re.compile(r"\b[A-Z]{2}\b")
 _US_STATE_SEG_RE = re.compile(
     r"(?:^|;)\s*(?P<city>[^,;]+),\s*(?P<st>CO|IN|DE|OR|OK|ME|HI|AR)(?:\s+\d{5}(?:-\d{4})?)?\s*(?=;|$)"
 )
+_STATE_CODES = (_US_CODES - {"US"}) | _CA_CODES | {
+    "CA", "CO", "IN", "DE", "OR", "OK", "ME", "HI", "AR"}
 # Of those codes, these are also ISO country codes (Germany, India, Colombia, Argentina):
 # "Ehningen, DE" is Germany. A segment ending in one counts as US only when the gazetteer
 # knows the city in that state ("Wilmington, DE") or a ZIP code follows.
@@ -365,6 +422,14 @@ def _city_country(city: str, st: str) -> str | None:
     return "US" if us and not ca else "CA" if ca and not us else None
 
 
+def _is_foreign(segment: str) -> bool:
+    """Names a foreign country or "UK", and is not a known US/CA "City, ST" ("Mexico, MO")."""
+    if not (_FOREIGN_RE.search(segment.lower()) or _UK_TOKEN_RE.search(segment)):
+        return False
+    m = _CITY_SEG_RE.match(re.sub(r"\([^)]*\)\s*$", "", segment))
+    return not (m and _city_country(m.group("city"), m.group("st")))
+
+
 @dataclass
 class _Loc:
     countries: list[str]
@@ -373,15 +438,19 @@ class _Loc:
 
 
 def _detect_location(location: str, rules: _Rules) -> _Loc:
+    location = _US_HOURS_RE.sub("", location)
     low = location.lower()
     ca = us = False
     cities: list[str] = []
+    segments = re.split(r"[;|/]|\s+or\s+", location)
+    home = [seg for seg in segments if not _is_foreign(seg)]
+    tier_text = " ; ".join(seg.lower() for seg in home if not _SHARED_COUNTRY_RE.search(seg))
 
     for terms, pat, is_ca in ((rules.ca_terms, rules.ca_re, True), (rules.us_terms, rules.us_re, False)):
         if pat is None:
             continue
         for term in terms:
-            if re.search(_term_re(term), low):
+            if re.search(_term_re(term), tier_text):
                 if is_ca:
                     ca = True
                 else:
@@ -389,31 +458,24 @@ def _detect_location(location: str, rules: _Rules) -> _Loc:
                 if term not in _NOT_CITIES and term not in cities:
                     cities.append(term)
 
-    if _CA_NAME_RE and _CA_NAME_RE.search(low):
+    if (_CA_NAME_RE and _CA_NAME_RE.search(low)) or any(map(_CA_ABBR_RE.search, home)):
         ca = True
     if _US_NAME_RE.search(low):
         us = True
     if _BOTH_RE and _BOTH_RE.search(low):
         ca = us = True
 
-    if re.search(r"\bU\.S\.", location):
+    if re.search(r"\bU\.S\.|\bUS\b", location):
         us = True
     # 2-letter codes only from segments with no foreign name: in "United Kingdom,
     # Edinburgh, SC" the SC is Scotland, not South Carolina.
-    codes = {
-        code
-        for seg in re.split(r"[;|]", location)
-        if not ((_FOREIGN_RE and _FOREIGN_RE.search(seg.lower())) or _UK_TOKEN_RE.search(seg))
-        for code in _CODE_RE.findall(seg)
-    }
+    codes = {code for seg in home for code in _CODE_RE.findall(seg)}
     if codes & _CA_CODES:
         ca = True
     if codes & _US_CODES:
         us = True
     # Gazetteer: "City, ST" segments (country-less or "City, CA"). Only adds a country.
-    for seg in re.split(r"[;|]", location):
-        if (_FOREIGN_RE and _FOREIGN_RE.search(seg.lower())) or _UK_TOKEN_RE.search(seg):
-            continue
+    for seg in home:
         m = _CITY_SEG_RE.match(seg)
         if not m:
             continue
@@ -427,7 +489,7 @@ def _detect_location(location: str, rules: _Rules) -> _Loc:
     if "CA" in codes and not (ca or us):
         ca = True
 
-    foreign = bool((_FOREIGN_RE and _FOREIGN_RE.search(low)) or _UK_TOKEN_RE.search(location))
+    foreign = len(home) < len(segments)
     if not foreign:
         for m in _US_STATE_SEG_RE.finditer(location):
             st = m.group("st")
@@ -435,7 +497,14 @@ def _detect_location(location: str, rules: _Rules) -> _Loc:
                     or _city_country(m.group("city"), st) == "US"):
                 us = True
     countries = [c for c, on in (("CA", ca), ("US", us)) if on]
-    return _Loc(countries, cities, foreign)
+
+    def shared(seg: str) -> bool:
+        return bool(_SHARED_RE.search(seg)) and not _STATE_CODES.intersection(_CODE_RE.findall(seg))
+
+    remote_here = any(_is_remote(seg) and _HOME_SCOPE_RE.search(seg)
+                      and not _is_foreign(seg) and not shared(seg)
+                      for seg in re.split(r"[;|]", location))
+    return _Loc(countries, cities, (foreign or any(map(shared, segments))) and not remote_here)
 
 
 # ---- term tags ("Summer 2027") ----------------------------------------------

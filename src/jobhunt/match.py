@@ -47,7 +47,8 @@ def matches(sub, tags: Classification) -> bool:
     if not tags.eligible or tags.level not in sub.levels:
         return False
     wanted = {c.upper() for c in sub.countries}
-    if not (bool(wanted & {c.upper() for c in tags.countries}) or tags.location_opaque or tags.remote):
+    if not (bool(wanted & {c.upper() for c in tags.countries}) or tags.location_opaque
+            or (tags.remote and not tags.countries)):
         return False
     return passes_grad_filter(getattr(sub, "grad_date", None), tags.terms)
 

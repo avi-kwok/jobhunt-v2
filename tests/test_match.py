@@ -2,6 +2,8 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from jobhunt.classify import Classification
 from jobhunt.match import matches, sort_key
 
@@ -81,3 +83,11 @@ def test_matches_applies_grad_filter_last():
     assert matches(sub(grad_date="2028-04"), tags(terms=[]))
     assert matches(sub(), tags(terms=["Summer 2035"]))  # no grad_date attr at all
     assert not matches(sub(grad_date="2028-04", levels=["coop"]), tags(terms=["Fall 2027"]))
+
+
+@pytest.mark.parametrize("wanted,countries,expected", [
+    (["US"], ["CA"], False), (["CA"], ["US"], False), (["US"], ["CA", "US"], True),
+    (["CA"], ["CA", "US"], True), (["US"], [], True), (["CA"], [], True),
+])
+def test_remote_passes_only_without_a_country(wanted, countries, expected):
+    assert matches(sub(countries=wanted), tags(countries=countries, remote=True)) is expected
