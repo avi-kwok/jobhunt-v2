@@ -12,7 +12,7 @@ from email.utils import parsedate_to_datetime
 from abc import ABC, abstractmethod
 from html import unescape
 from html.parser import HTMLParser
-from typing import Callable, Type
+from typing import Callable, Type, TypedDict
 from urllib.parse import urlsplit
 
 import httpx
@@ -55,6 +55,29 @@ class BotChallenge(httpx.HTTPStatusError):
     partial: tuple = ()
 
 
+REFUSAL_HEADERS = ("server", "via", "retry-after", "cf-mitigated")
+
+
+_SECRET_PARAM = re.compile(r"(?i)([?&](?:[\w-]*(?:token|secret|signature|password)|api[_-]?key|access[_-]key|key|sig|auth)=)[^&]*")
+
+
+def _is_challenge(resp: httpx.Response) -> bool:
+    return resp.headers.get("cf-mitigated", "").strip().lower() == "challenge"
+
+
+class RefusalRow(TypedDict, total=False):
+    n: int
+    t: float
+    gap: float | None
+    ms: int
+    attempt: int
+    new_conn: bool
+    path: str
+    status: int | str
+    headers: dict[str, str]  # refused attempts only
+    final_host: str
+
+
 class HostStats:
     """Thread-safe per-host request counters for ONE scan (reset by begin_scan()).
 
@@ -72,6 +95,8 @@ class HostStats:
         self._consec: dict[str, int] = {}
         self._first_fail: dict[str, dict] = {}
         self._caution: set[str] = set()
+        self._t0 = time.monotonic()
+        self._attempts: dict[str, list[tuple[float, float, RefusalRow]]] = {}
 
     def _h(self, host: str) -> dict[str, int]:
         return self._hosts.setdefault(host, dict.fromkeys(self.FIELDS, 0))
@@ -112,6 +137,40 @@ class HostStats:
     def record_transport_error(self, host: str) -> None:
         with self._lock:
             self._h(host)["requests"] += 1
+
+    def record_attempt(self, host: str, start: float, attempt: int, new_conn: bool, path: str,
+                       outcome: httpx.Response | httpx.TransportError) -> None:
+        end = time.monotonic()
+        row: RefusalRow = {
+            "t": round(start - self._t0, 2), "ms": round((end - start) * 1000), "attempt": attempt,
+            "new_conn": new_conn, "path": _SECRET_PARAM.sub(r"\1***", path),
+        }
+        if isinstance(outcome, httpx.Response):
+            row["status"] = outcome.status_code
+            if outcome.history and outcome.url.host != host:
+                row["final_host"] = outcome.url.host
+            if outcome.status_code in (429, 403) or _is_challenge(outcome):
+                row["headers"] = {k: v for k, v in outcome.headers.items()
+                                  if k in REFUSAL_HEADERS or "ratelimit" in k}
+        else:
+            row["status"] = type(outcome).__name__
+        with self._lock:
+            self._attempts.setdefault(host, []).append((start, end, row))
+
+    def refusals(self) -> dict[str, list[RefusalRow]]:
+        """Every attempt, in send order, for each host that refused at least one this scan."""
+        out: dict[str, list[RefusalRow]] = {}
+        with self._lock:
+            for host, attempts in sorted(self._attempts.items()):
+                if all("headers" not in row for *_, row in attempts):
+                    continue
+                busy_until: float | None = None
+                for n, (start, end, row) in enumerate(sorted(attempts, key=lambda a: a[0]), 1):
+                    # measured from the latest end so far: negative means requests overlapped
+                    gap = None if busy_until is None else round(start - busy_until, 2)
+                    out.setdefault(host, []).append({**row, "n": n, "gap": gap})
+                    busy_until = end if busy_until is None else max(busy_until, end)
+        return out
 
     def count(self, host: str, field: str) -> int:
         with self._lock:
@@ -179,11 +238,24 @@ def request_with_retry(
     STATS under the URL's host.
     """
     host = urlsplit(url).hostname or ""
+    path = client.build_request(method, url, params=kwargs.get("params")).url.raw_path.decode("ascii")
+    extensions = dict(kwargs.pop("extensions", None) or {})
+    caller_trace = extensions.get("trace")
     last_exc: Exception | None = None
     for attempt in range(retries):
+        events: set[str] = set()
+
+        def trace(name: str, info: dict) -> None:
+            events.add(name)
+            if caller_trace is not None:
+                caller_trace(name, info)
+
+        extensions["trace"] = trace
+        start = time.monotonic()
         try:
-            resp = client.request(method, url, **kwargs)
+            resp = client.request(method, url, extensions=extensions, **kwargs)
         except httpx.TransportError as exc:
+            STATS.record_attempt(host, start, attempt, "connection.connect_tcp.started" in events, path, exc)
             STATS.record_transport_error(host)
             last_exc = exc
             if attempt == retries - 1:
@@ -192,8 +264,9 @@ def request_with_retry(
             time.sleep(backoff * (2**attempt) + random.uniform(0, 0.5))
             continue
 
+        STATS.record_attempt(host, start, attempt, "connection.connect_tcp.started" in events, path, resp)
         STATS.record_response(host, resp.status_code, resp.headers)
-        if resp.headers.get("cf-mitigated", "").strip().lower() == "challenge":
+        if _is_challenge(resp):
             raise BotChallenge(
                 f"bot challenge {resp.status_code}", request=resp.request, response=resp
             )

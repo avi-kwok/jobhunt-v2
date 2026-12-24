@@ -20,6 +20,7 @@ from rich.table import Table
 from . import adapters  # noqa: F401 - registers adapters
 from . import db as v2db
 from . import crypto, health, llm_tiebreak, pipeline, scheduler, security, webhooks
+from .adapters import base
 from .budget import BudgetExceeded, BudgetGuard  # tailor + `budget` command only
 from .classify import Classification, classify
 from .config import load_config
@@ -89,6 +90,8 @@ SCAN_HISTORY_PATH = LOGS_DIR / "scan_history.jsonl"
 COMPANY_OUTCOMES_PATH = LOGS_DIR / "company_outcomes.jsonl"
 COMPANY_OUTCOMES_RETENTION = timedelta(days=14)
 COMPANY_LAST_OK_PATH = LOGS_DIR / "company_last_ok.json"
+REFUSALS_PATH = LOGS_DIR / "refusals.jsonl"
+REFUSALS_RETENTION = timedelta(days=5)
 HEALTH_WARN_PATH = LOGS_DIR / "health_warnings.json"
 HEALTH_WARN_COOLDOWN = timedelta(hours=24)  # per alert id
 
@@ -500,6 +503,8 @@ def scan(
             )
     finally:
         conn.close()
+        if not seed:
+            _refusals(datetime.now(timezone.utc))
 
     # Real fetching/notifying is done — stand the watchdog down.
     _watchdog.cancel()
@@ -582,6 +587,21 @@ def _company_outcomes(report, pre: dict[str, str], now: datetime) -> None:
     ok = [n for n, (s, _) in c.items() if s == "ok"]
     if ok:
         _write_json(COMPANY_LAST_OK_PATH, {**_read_json(COMPANY_LAST_OK_PATH), **dict.fromkeys(ok, now.isoformat())})
+
+
+def _refusals(now: datetime) -> None:
+    hosts = base.STATS.refusals()
+    if not hosts:
+        return
+    entry = {"ts": now.isoformat(), "origin": ORIGIN, "lane": _LANE, "hosts": hosts}
+    try:
+        try:
+            health.append_history(REFUSALS_PATH, entry, now, REFUSALS_RETENTION)
+        except UnicodeDecodeError:
+            REFUSALS_PATH.write_text(REFUSALS_PATH.read_text(errors="ignore"))
+            health.append_history(REFUSALS_PATH, entry, now, REFUSALS_RETENTION)
+    except OSError as exc:
+        console.print(f"[yellow]Could not save {REFUSALS_PATH}:[/] {escape(str(exc))}")
 
 
 def _health_followup() -> None:

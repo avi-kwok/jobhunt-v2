@@ -41,6 +41,7 @@ def _env(monkeypatch, secret_key, tmp_path):
     monkeypatch.setattr(cli, "SCAN_HISTORY_PATH", tmp_path / "scan_history.jsonl")
     monkeypatch.setattr(cli, "COMPANY_OUTCOMES_PATH", tmp_path / "company_outcomes.jsonl")
     monkeypatch.setattr(cli, "COMPANY_LAST_OK_PATH", tmp_path / "company_last_ok.json")
+    monkeypatch.setattr(cli, "REFUSALS_PATH", tmp_path / "refusals.jsonl")
     monkeypatch.setattr(cli, "HEALTH_WARN_PATH", tmp_path / "health_warnings.json")
     monkeypatch.setattr(cli, "CHALLENGE_STRIKES_PATH", tmp_path / "challenge_strikes.json")
     monkeypatch.setattr(cli, "CHALLENGE_CAUTION_PATH", tmp_path / "challenge_caution.json")
