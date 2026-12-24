@@ -84,3 +84,9 @@ def test_429_retry_after_is_honored_then_succeeds():
     resp = request_with_retry(httpx.Client(), "GET", "https://x.test/api", backoff=0)
     assert resp.status_code == 200
     assert calls["n"] == 2  # retried once after the 429
+
+
+def test_company_delay_honours_lever_crawl_delay():
+    from jobhunt.config import load_config
+
+    assert load_config().politeness.company_delay_min >= 1.0

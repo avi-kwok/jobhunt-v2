@@ -218,7 +218,7 @@ companies:
   ats: greenhouse
   slug: asana
 - name: BenchSci
-  ats: lever
+  ats: ashby
   slug: benchsci
   priority: 2
 - name: Brex
@@ -1369,8 +1369,8 @@ companies:
 - name: Vention
   added: 2026-11-22
   priority: 4
-  ats: smartrecruiters
-  slug: Vention
+  ats: teamtailor
+  host: vention.na.teamtailor.com
 - name: Freshworks
   priority: 4
   ats: smartrecruiters
@@ -1379,11 +1379,10 @@ companies:
   priority: 4
   ats: smartrecruiters
   slug: Assent
-# verified live: smartrecruiters totalFound=1 (full board, not intern-only)
 - name: Genetec
   priority: 4
-  ats: smartrecruiters
-  slug: Genetec
+  ats: workable
+  slug: genetec-inc
 - name: Rogers Communications
   priority: 4
   ats: successfactors
@@ -1895,8 +1894,8 @@ companies:
 # Added 2026-11-13 (workflow: Canadian/US expansion)
 - name: Apera AI
   priority: 4
-  ats: greenhouse
-  slug: aperaaiinc
+  ats: bamboohr
+  slug: aperaai
 - name: Veralto
   priority: 4
   ats: phenom
@@ -2074,7 +2073,7 @@ companies:
 - name: Valsoft Corporation
   priority: 4
   ats: workable
-  slug: valsoft
+  slug: valsoft-corp
 - name: Terminal
   priority: 4
   ats: ashby
@@ -2337,3 +2336,140 @@ companies:
   priority: 1
   ats: ashby
   slug: Superhuman Platform Inc
+- name: Definity Financial
+  added: 2026-12-24
+  priority: 4
+  ats: oraclehcm
+  host: hdks.fa.ca2.oraclecloud.com
+  site: Careers-Definity
+- name: Perseus Group
+  added: 2026-12-24
+  priority: 4
+  ats: workday
+  tenant: talentmanagementsolution
+  wd: wd3
+  site: perseus-careers
+  workday_extra_sites: [Perseus-careers1]
+- name: Mogo
+  added: 2026-12-24
+  priority: 4
+  ats: jazzhr
+  slug: mogo
+- name: Generac
+  added: 2026-12-24
+  priority: 4
+  ats: workday
+  tenant: generac
+  wd: wd5
+  site: External
+- name: Ross Video
+  added: 2026-12-24
+  priority: 4
+  ats: jobvite
+  slug: ross-video-careers
+- name: Dapper Labs
+  added: 2026-12-24
+  priority: 4
+  ats: kula
+  host: careers.kula.ai
+  slug: dapperlabs
+- name: Shopify
+  added: 2026-12-24
+  priority: 1
+  ats: shopify
+  host: www.shopify.com
+- name: 1QBit
+  added: 2026-12-24
+  priority: 4
+  ats: oneqbit
+  host: 1qbit.com
+- name: Proposify
+  added: 2026-12-24
+  priority: 4
+  ats: humi
+  host: prop.applytojobs.ca
+- name: DataVisor
+  added: 2026-12-24
+  priority: 4
+  ats: workable
+  slug: datavisor-jobs
+- name: Mercor
+  added: 2026-12-24
+  priority: 4
+  ats: ashby
+  slug: mercor
+- name: AfterQuery
+  added: 2026-12-24
+  priority: 4
+  ats: ashby
+  slug: afterquery
+- name: Powerex
+  added: 2026-12-24
+  priority: 4
+  ats: lever
+  slug: powerex
+- name: ScalePad
+  added: 2026-12-24
+  priority: 4
+  ats: bamboohr
+  slug: scalepad
+- name: Creator.co
+  added: 2026-12-24
+  priority: 4
+  ats: bamboohr
+  slug: creator
+- name: Swoop
+  added: 2026-12-24
+  priority: 4
+  ats: rippling
+  slug: swoopishiring
+- name: KRAFTON
+  added: 2026-12-24
+  priority: 4
+  ats: greenhouse
+  slug: kraftonamericas
+- name: BCLC
+  added: 2026-12-24
+  priority: 4
+  ats: successfactors
+  host: careers.bclc.com
+- name: ICBC
+  added: 2026-12-24
+  priority: 4
+  ats: successfactors
+  host: careers.icbc.com
+- name: Cotality
+  added: 2026-12-24
+  priority: 4
+  ats: workday
+  tenant: cotality
+  wd: wd115
+  site: Global
+- name: Amdocs
+  added: 2026-12-24
+  priority: 4
+  ats: eightfold
+  host: jobs.amdocs.com
+  slug: amdocs.com
+  eightfold_mode: pcsx
+- name: LUCID Vision Labs
+  added: 2026-12-24
+  priority: 4
+  ats: lucidvision
+  host: thinklucid.com
+- name: Bosch
+  added: 2026-12-24
+  priority: 4
+  ats: smartrecruiters_careers
+  host: careers.smartrecruiters.com
+  slug: BoschGroup/canada
+- name: UnitedHealth Group
+  added: 2026-12-24
+  priority: 4
+  ats: radancy
+  host: careers.unitedhealthgroup.com
+- name: Capgemini
+  added: 2026-12-24
+  priority: 4
+  ats: successfactors
+  host: careers.capgemini.com
