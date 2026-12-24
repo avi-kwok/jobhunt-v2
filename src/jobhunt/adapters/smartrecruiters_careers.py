@@ -1,7 +1,8 @@
 """SmartRecruiters careers-site adapter — public careers.smartrecruiters.com pages (HTML), no auth.
 
 Config mapping: `host` = careers.smartrecruiters.com, `slug` = the company identifier in the
-careers URL (IFS1 for https://careers.smartrecruiters.com/IFS1).
+careers URL (IFS1 for https://careers.smartrecruiters.com/IFS1), optionally followed by a career
+page name (BoschGroup/canada): posting links carry the identifier alone.
 
 The careers page renders postings server-side, grouped by location (`section[data-qty]` with an
 `h3` location heading). The page advertises its location pages in `data-groups-pages`; pages 1..N-1
@@ -43,8 +44,9 @@ class SmartRecruitersCareersAdapter(Adapter):
         if not company.host or not company.slug:
             raise ValueError(f"{company.name}: smartrecruiters_careers adapter needs a host and a slug")
         base = f"https://{company.host}/{company.slug}"
+        identifier = company.slug.split("/")[0]
         anchor = re.compile(
-            rf'<a href="(https://jobs\.smartrecruiters\.com/{re.escape(company.slug)}/(\d+)-[^"]*)"'
+            rf'<a href="(https://jobs\.smartrecruiters\.com/{re.escape(identifier)}/(\d+)-[^"]*)"'
             r'[^>]*js-job-ad-link">(.*?)</a>',
             re.S,
         )
@@ -58,6 +60,7 @@ class SmartRecruitersCareersAdapter(Adapter):
 
         jobs: dict[str, Job] = {}
         more_requests = 0
+        listed = False
 
         def add(text: str, location: str | None, section: set[str]) -> None:
             for url, job_id, body in anchor.findall(text):
@@ -78,7 +81,8 @@ class SmartRecruitersCareersAdapter(Adapter):
                     )
 
         def collect(text: str) -> None:
-            nonlocal more_requests
+            nonlocal listed, more_requests
+            listed = listed or "js-job-ad-link" in text
             parts = re.split(r'<section data-qty="(\d+)"', text)
             for qty, chunk in zip(parts[1::2], parts[2::2]):
                 loc = LOCATION_RE.search(chunk)
@@ -113,4 +117,6 @@ class SmartRecruitersCareersAdapter(Adapter):
             )
             resp.raise_for_status()
             collect(resp.text)
+        if listed and not jobs:
+            raise ValueError(f"{company.name}: smartrecruiters_careers page lists postings but none parsed")
         return list(jobs.values())

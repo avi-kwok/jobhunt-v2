@@ -153,3 +153,34 @@ def test_show_more_request_cap(monkeypatch):
     jobs = run()
     assert route.call_count == 1
     assert len(jobs) == 4
+
+
+@respx.mock
+def test_named_career_page_matches_links_by_identifier():
+    url = "https://careers.smartrecruiters.com/BoschGroup/canada"
+    respx.get(url).mock(return_value=httpx.Response(200, text=fixture("careers_named_page.html")))
+    company = CompanyConfig(name="Bosch", ats="smartrecruiters_careers",
+                            host="careers.smartrecruiters.com", slug="BoschGroup/canada")
+    jobs = sc.SmartRecruitersCareersAdapter(httpx.Client()).fetch(company)
+    assert len(jobs) == 6
+    assert jobs[0].title == "Factory Automation Engineering Intern - New Grad Opportunity"
+    assert jobs[0].location == "Burlington, Canada" and jobs[0].external_id == "744000152918940"
+
+
+@respx.mock
+def test_listed_postings_that_do_not_parse_raise():
+    text = fixture("careers_named_page.html").replace("/BoschGroup/7", "/OtherName/7")
+    respx.get(BASE).mock(return_value=httpx.Response(200, text=text))
+    with pytest.raises(ValueError, match="none parsed"):
+        run()
+
+
+@respx.mock
+def test_cards_only_on_a_later_page_that_do_not_parse_raise():
+    page2 = fixture("groups_page2.html").replace("/IFS1/", "/Other/")
+    empty = '<div id="st-openings" data-groups-pages="2"></div>'
+    respx.get(BASE).mock(return_value=httpx.Response(200, text=empty))
+    respx.get(GROUPS).mock(return_value=httpx.Response(200, text=page2))
+    respx.get(f"{BASE}/api/more").mock(return_value=httpx.Response(200, text=""))
+    with pytest.raises(ValueError, match="none parsed"):
+        run()

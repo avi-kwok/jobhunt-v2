@@ -1,0 +1,59 @@
+{
+ "items": [
+  {
+   "requisitionList": [
+    {
+     "Id": "9574",
+     "Title": "Administrator, Commercial Insurance Intake (12 month Contract)",
+     "PostedDate": "2026-12-23",
+     "PrimaryLocation": "Toronto, ONT, Canada",
+     "secondaryLocations": [
+      {
+       "RequisitionLocationId": 300002828477789,
+       "GeographyNodeId": 300000021020112,
+       "GeographyId": 300000007187421,
+       "Name": "Calgary, AB, Canada",
+       "CountryCode": "CA",
+       "Latitude": 51.03448,
+       "Longitude": -114.37353
+      },
+      {
+       "RequisitionLocationId": 300002828477791,
+       "GeographyNodeId": 300000021020120,
+       "GeographyId": 300000007187035,
+       "Name": "Vancouver, BC, Canada",
+       "CountryCode": "CA",
+       "Latitude": 49.28009,
+       "Longitude": -123.08025
+      },
+      {
+       "RequisitionLocationId": 300002828477790,
+       "GeographyNodeId": 300000021020137,
+       "GeographyId": 300000007182352,
+       "Name": "Waterloo, ONT, Canada",
+       "CountryCode": "CA",
+       "Latitude": 44.32977,
+       "Longitude": -64.68685
+      },
+      {
+       "RequisitionLocationId": 300002828477792,
+       "GeographyNodeId": 300000021020149,
+       "GeographyId": 300000007191078,
+       "Name": "Ottawa, ONT, Canada",
+       "CountryCode": "CA",
+       "Latitude": 45.37992,
+       "Longitude": -75.64919
+      }
+     ]
+    },
+    {
+     "Id": "9446",
+     "Title": "Int Representative, Subrogation",
+     "PostedDate": "2026-12-18",
+     "PrimaryLocation": "Montreal, QUE, Canada",
+     "secondaryLocations": []
+    }
+   ]
+  }
+ ]
+}

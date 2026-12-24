@@ -1,3 +1,6 @@
+import json
+from pathlib import Path
+
 import httpx
 import pytest
 import respx
@@ -61,3 +64,42 @@ def test_http_error_propagates():
 def test_needs_slug():
     with pytest.raises(ValueError):
         WorkableAdapter(client=httpx.Client()).fetch(CompanyConfig(name="X"))
+
+
+@respx.mock
+def test_all_published_locations_are_kept():
+    # real shapes: one entry per location under a shared shortcode (genetec-inc), or one entry
+    # with several `locations`, some of them hidden
+    fix = json.loads((Path(__file__).parent / "fixtures/workable/multi_location.json").read_text())
+    route = respx.get(URL).mock(return_value=httpx.Response(200, json=fix))
+    assert [j.location for j in run()] == [
+        "France (Remote) | Belgium (Remote)",
+        # hidden locations are on the public job page too
+        "United Kingdom (Remote) | South Africa (Remote) | Bulgaria (Remote) | Portugal (Remote)",
+        "France (Remote)",
+    ]
+    assert route.call_count == 1
+
+
+@respx.mock
+def test_published_locations_list_is_joined():
+    d = job("M1")
+    d["locations"] = [
+        {"city": "Toronto", "region": "Ontario", "country": "Canada", "hidden": False},
+        {"city": "Boston", "region": "Massachusetts", "country": "United States", "hidden": False},
+        {"city": "Paris", "region": None, "country": "France", "hidden": True},
+    ]
+    respx.get(URL).mock(return_value=httpx.Response(200, json={"jobs": [d]}))
+    assert run()[0].location == "Toronto, Ontario, Canada | Boston, Massachusetts, United States | Paris, France"
+
+
+@pytest.mark.parametrize("payload", [
+    {}, {"error": "x"}, {"jobs": None},
+    {"jobs": [{**job("A1"), "shortcode": None}]},
+    {"jobs": [{**job("A1"), "title": ""}]},
+])
+@respx.mock
+def test_malformed_payload_raises(payload):
+    respx.get(URL).mock(return_value=httpx.Response(200, json=payload))
+    with pytest.raises(ValueError):
+        run()

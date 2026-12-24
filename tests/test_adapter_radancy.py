@@ -89,3 +89,41 @@ def test_sitemap_without_job_urls_raises():
         200, text='<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://jobs.example.com/x</loc></url></urlset>'))
     with pytest.raises(ValueError, match="no /job/"):
         run()
+
+
+@respx.mock
+def test_sitemap_index_without_job_urls_raises():
+    respx.get(BASE + "/sitemap.xml").mock(return_value=httpx.Response(
+        200, text='<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><sitemap><loc>https://jobs.example.com/sitemap-1.xml</loc></sitemap></sitemapindex>'))
+    with pytest.raises(ValueError, match="no /job/"):
+        run()
+
+
+@respx.mock
+def test_raw_control_characters_in_json_ld():
+    respx.get(BASE + "/sitemap.xml").mock(return_value=httpx.Response(200, text=SITEMAP))
+    respx.get(J1003).mock(return_value=httpx.Response(200, text=JOB_HTML.replace("<p>Build ", "<p>Build\t")))
+    respx.get(J1002).mock(return_value=httpx.Response(200, text="<html></html>"))
+    assert run()[0].description == "Build things"
+
+
+@pytest.mark.parametrize("status", [404, 410])
+@respx.mock
+def test_gone_posting_skips_only_itself(status):
+    respx.get(BASE + "/sitemap.xml").mock(return_value=httpx.Response(200, text=SITEMAP))
+    respx.get(J1003).mock(return_value=httpx.Response(status))
+    respx.get(J1002).mock(return_value=httpx.Response(200, text=JOB_HTML))
+    [job] = run()
+    assert job.external_id == "1002" and job.description == "Build things"
+
+
+@pytest.mark.parametrize("response", [
+    httpx.Response(403), httpx.Response(429, headers={"Retry-After": "0"}),
+    httpx.Response(404, headers={"cf-mitigated": "challenge"}),
+])
+@respx.mock
+def test_refusal_stops_detail_fetches(response):
+    respx.get(BASE + "/sitemap.xml").mock(return_value=httpx.Response(200, text=SITEMAP))
+    respx.get(J1003).mock(return_value=response)
+    other = respx.get(J1002).mock(return_value=httpx.Response(200, text=JOB_HTML))
+    assert len(run()) == 2 and other.call_count == 0

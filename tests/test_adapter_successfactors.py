@@ -5,11 +5,20 @@ import pytest
 import respx
 
 import jobhunt.adapters.successfactors as sf
+from jobhunt.classify import classify
+from jobhunt.config import load_config
 from jobhunt.models import CompanyConfig
 
 FIX = Path(__file__).parent / "fixtures" / "successfactors"
 URL = "https://jobs.example.com/search/"
 CO = CompanyConfig(name="Ex", ats="successfactors", host="jobs.example.com")
+
+
+@pytest.fixture(autouse=True)
+def slept(monkeypatch):
+    calls = []
+    monkeypatch.setattr(sf.time, "sleep", calls.append)
+    return calls
 
 
 def fx(name):
@@ -103,3 +112,69 @@ def test_unify_shell_raises_pointing_to_sitemap_adapter():
     respx.get(URL).mock(return_value=httpx.Response(200, text=fx("unify_search.html")))
     with pytest.raises(ValueError, match="successfactors_sitemap"):
         run()
+
+
+def rows(*locations):
+    return '<span class="paginationLabel"></span>' + "".join(
+        f'<table><tr class="data-row"><td><a class="jobTitle-link" href="/job/x/{i}/">Software Intern</a></td>'
+        f'<td class="colLocation">{loc}</td></tr></table>' for i, loc in enumerate(locations, 1))
+
+
+@respx.mock
+def test_location_loses_more_suffix():
+    respx.get(URL).mock(return_value=httpx.Response(200, text=rows(
+        "Boston, MA", "North Vancouver, British Columbia, Canada +1 more…")))
+    assert [j.location for j in run()] == ["Boston, MA", "North Vancouver, British Columbia, Canada"]
+
+
+@respx.mock
+def test_pauses_between_requests(slept):
+    respx.get(URL).mock(return_value=httpx.Response(200, text=fx("page1.html")))
+    run()
+    assert slept == [sf.DELAY] * (len(sf.SEARCH_TERMS) - 1)
+
+
+@respx.mock
+def test_every_request_asks_newest_first():
+    route = respx.get(URL).mock(return_value=httpx.Response(200, text=fx("page1.html")))
+    run()
+    for call in route.calls:
+        params = call.request.url.params
+        assert params["sortColumn"] == "referencedate" and params["sortDirection"] == "desc"
+
+
+@respx.mock
+def test_capgemini_country_codes_are_not_read_as_states():
+    respx.get("https://careers.capgemini.com/search/").mock(return_value=httpx.Response(200, text=rows(
+        "Casablanca, MA +1 more…", "MA", "Tunis, TN", "Libreville, GA", "Chicago, IL, US", "Toronto, CA")))
+    jobs = sf.SuccessFactorsAdapter(httpx.Client()).fetch(
+        CompanyConfig(name="Capgemini", ats="successfactors", host="careers.capgemini.com"))
+    assert [j.location for j in jobs] == [
+        "Casablanca, Morocco", "Morocco", "Tunis, Tunisia", "Libreville, Gabon", "Chicago, IL, US", "Toronto, CA"]
+
+
+def verdicts(*locations, host="jobs.example.com"):
+    respx.get(f"https://{host}/search/").mock(return_value=httpx.Response(200, text=rows(*locations)))
+    cfg = load_config()
+    jobs = sf.SuccessFactorsAdapter(httpx.Client()).fetch(CompanyConfig(name="Ex", ats="successfactors", host=host))
+    return [classify(j, cfg.criteria, cfg.location_tiers, None).countries for j in jobs]
+
+
+@respx.mock
+def test_three_part_foreign_locations_are_rejected_on_any_host():
+    assert verdicts("Bogota, DC, CO", "Bangalore, KA, IN", "Berlin, BE, DE", "Tijuana, BC, MX",
+                    "Panama City, PA, PA +2 more…", "Delhi, DL, IN",
+                    "Guindy, Chennai, TN, IN", "Tijuana, BC, MX, 22000") == [[]] * 8
+
+
+@respx.mock
+def test_us_and_canadian_locations_keep_their_countries():
+    assert verdicts("Denver, CO, US", "Toronto, ON, CA", "Denver, CO", "Wilmington, DE") == [["US"], ["CA"], ["US"], ["US"]]
+
+
+@respx.mock
+def test_us_and_canadian_text_with_postcode_is_unchanged():
+    locations = ["Toronto, ON, CA, M5H 1H1", "Austin, TX, US, 78701"]
+    respx.get(URL).mock(return_value=httpx.Response(200, text=rows(*locations)))
+    assert [j.location for j in run()] == locations
+    assert verdicts(*locations) == [["CA"], ["US"]]

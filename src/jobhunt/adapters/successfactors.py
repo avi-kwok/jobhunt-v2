@@ -9,7 +9,7 @@ Config mapping: ``host`` = career-site hostname (e.g. ``jobs.rogers.com``); ``sl
 and ``site`` are unused. ``host`` is also the per-host politeness key.
 
 Efficiency: instead of paging the whole board we union the searches in ``SEARCH_TERMS``
-(intern / co-op / student), each paged by ``startrow`` up to ``MAX_PAGES``, deduped by
+(intern / co-op / student), newest first, each paged by ``startrow`` up to ``MAX_PAGES``, deduped by
 the numeric job id at the end of the posting URL. Search is fuzzy (it also matches
 descriptions), so some results are not internships; the downstream title filter handles
 that. The list page has no description, so ``description`` is left empty.
@@ -18,6 +18,7 @@ that. The list page has no description, so ``description`` is left empty.
 from __future__ import annotations
 
 import re
+import time
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 
@@ -27,6 +28,16 @@ from .base import Adapter, register, request_with_retry
 SEARCH_TERMS = ("intern", "co-op", "student")
 PAGE_SIZE = 25
 MAX_PAGES = 10  # per search (=250 rows)
+DELAY = 1.0
+# ISO country codes that classify would otherwise read as a US state or Canadian territory.
+_ISO_COUNTRIES = {
+    "AL": "Albania", "AR": "Argentina", "AZ": "Azerbaijan", "CO": "Colombia", "DE": "Germany", "GA": "Gabon",
+    "IL": "Israel", "IN": "India", "KY": "Cayman Islands", "LA": "Laos", "MA": "Morocco", "MD": "Moldova",
+    "ME": "Montenegro", "MN": "Mongolia", "MO": "Macao", "MS": "Montserrat", "MT": "Malta",
+    "NC": "New Caledonia", "NE": "Niger", "NU": "Niue", "PA": "Panama", "SC": "Seychelles", "SD": "Sudan",
+    "SK": "Slovakia", "TN": "Tunisia", "VA": "Vatican City", "YT": "Mayotte",
+}
+_FOREIGN_LOCATION_RE = re.compile(r"^(.+), [A-Z0-9]{1,3}, (?!US|CA)([A-Z]{2})(?:, [^,]*\d[^,]*)?$")
 _HEADERS = {"Accept": "text/html,application/xhtml+xml"}
 _ID_RE = re.compile(r"/(\d+)/?$")
 # Structural markers: the results label (pages with >=1 hit) or the RMK keyword search box
@@ -113,9 +124,12 @@ class SuccessFactorsAdapter(Adapter):
         seen: dict[str, Job] = {}
         for term in SEARCH_TERMS:
             for page in range(MAX_PAGES):
+                if page or term != SEARCH_TERMS[0]:
+                    time.sleep(DELAY)
                 resp = request_with_retry(
                     self.client, "GET", f"{base}/search/",
-                    params={"q": term, "startrow": page * PAGE_SIZE},
+                    params={"q": term, "startrow": page * PAGE_SIZE,
+                            "sortColumn": "referencedate", "sortDirection": "desc"},
                     headers=_HEADERS,
                 )
                 resp.raise_for_status()
@@ -133,12 +147,18 @@ class SuccessFactorsAdapter(Adapter):
                     if ext in seen:
                         continue
                     href = r["href"]
+                    location = re.sub(r"\s*\+\d+ more…$", "", r.get("location", ""))
+                    if m := _FOREIGN_LOCATION_RE.match(location):
+                        location = f"{m[1]}, {_ISO_COUNTRIES.get(m[2], m[2])}"
+                    elif company.host == "careers.capgemini.com":
+                        head, comma, code = location.rpartition(", ")
+                        location = head + comma + _ISO_COUNTRIES.get(code, code)
                     seen[ext] = Job(
                         source=self.ats,
                         company=company.name,
                         external_id=ext,
                         title=r.get("title", ""),
-                        location=r.get("location"),
+                        location=location or None,
                         url=href if href.startswith("http") else base + href,
                         posted_at=_parse_date(r.get("date")),
                     )

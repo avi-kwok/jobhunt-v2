@@ -31,7 +31,7 @@ def test_parse_dedupe_merge_locations():
     jobs = {j.external_id: j for j in run()}
     assert sorted(jobs) == ["a1", "a2", "a3"]
     j = jobs["a1"]
-    assert j.location == "Toronto | Remote" and j.department == "Eng"
+    assert j.location == "Remote | Toronto" and j.department == "Eng"
     assert j.url == "https://ats.rippling.com/ex/jobs/a1" and j.source == "rippling"
     assert j.description == "Build things\n\nAbout us" and j.posted_at.year == 2026
     assert j.employment_type == "Intern"

@@ -64,11 +64,14 @@ class OracleHcmAdapter(Adapter):
             )
             resp = request_with_retry(
                 self.client, "GET", url,
-                params={"onlyData": "true", "expand": "requisitionList", "finder": finder},
+                params={"onlyData": "true", "finder": finder,
+                        "expand": "requisitionList.secondaryLocations"},
             )
             resp.raise_for_status()
-            items = resp.json().get("items") or []
-            reqs = (items[0].get("requisitionList") or []) if items else []
+            items = resp.json().get("items")
+            if not isinstance(items, list) or items and not isinstance(items[0].get("requisitionList"), list):
+                raise ValueError(f"{company.name}: oraclehcm payload has no items or requisitionList")
+            reqs = items[0]["requisitionList"] if items else []
             if not reqs:
                 break
             out.extend(self._to_job(r, company) for r in reqs)
@@ -80,16 +83,20 @@ class OracleHcmAdapter(Adapter):
 
     @staticmethod
     def _to_job(r: dict, company: CompanyConfig) -> Job:
-        rid = str(r.get("Id"))
+        if not r.get("Id") or not r.get("Title"):
+            raise ValueError(f"{company.name}: oraclehcm requisition has no Id or Title")
+        rid = str(r["Id"])
         desc = " ".join(
             x for x in (r.get("ShortDescriptionStr"), r.get("ExternalResponsibilitiesStr")) if x
         )
+        places = [r.get("PrimaryLocation"),
+                  *(s.get("Name") for s in r.get("secondaryLocations") or [])]
         return Job(
             source="oraclehcm",
             company=company.name,
             external_id=rid,
-            title=r.get("Title") or "",
-            location=r.get("PrimaryLocation"),
+            title=r["Title"],
+            location=" | ".join(dict.fromkeys(filter(None, places))) or None,
             department=r.get("JobFamily"),
             employment_type=r.get("JobSchedule") or r.get("ContractType"),
             url=JOB_URL.format(host=company.host, site=company.site, id=rid),

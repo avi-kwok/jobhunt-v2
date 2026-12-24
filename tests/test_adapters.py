@@ -92,7 +92,7 @@ def test_ashby_parses():
                         "title": "SWE Intern",
                         "location": "Remote",
                         "jobUrl": "https://jobs.ashbyhq.com/ramp/x1",
-                        "departmentName": "Eng",
+                        "department": "Eng",
                         "employmentType": "Intern",
                         "publishedAt": "2026-05-01T00:00:00Z",
                         "descriptionPlain": "Ship code",
@@ -104,7 +104,7 @@ def test_ashby_parses():
     jobs = AshbyAdapter(client=httpx.Client()).fetch(
         CompanyConfig(name="Ramp", ats="ashby", slug="ramp")
     )
-    assert jobs[0].location == "Remote"
+    assert jobs[0].location == "Remote" and jobs[0].department == "Eng"
     assert jobs[0].url.endswith("/ramp/x1")
 
 
@@ -847,3 +847,15 @@ def test_workday_extra_sites_loaded_from_resolved_yaml(tmp_path):
     cfg = _lc(Path(__file__).resolve().parents[1] / "config.yaml", resolved_path=p)
     acme = [c for c in cfg.companies if c.name == "Acme"]
     assert acme and acme[0].workday_extra_sites == ["campus"]
+
+
+@respx.mock
+def test_ashby_joins_secondary_locations_and_adds_address_country():
+    usa = {"postalAddress": {"addressCountry": "United States"}}
+    row = {"id": "x", "title": "Software Intern", "location": "Mercor HQ, 181 Fremont Street", "address": usa,
+           "secondaryLocations": [{"location": "Toronto, Canada", "address": {"postalAddress": {"addressCountry": "Canada"}}},
+                                  {"location": "New York City", "address": None}]}
+    respx.get("https://api.ashbyhq.com/posting-api/job-board/m?includeCompensation=true").mock(
+        return_value=httpx.Response(200, json={"jobs": [row]}))
+    [job] = AshbyAdapter(client=httpx.Client()).fetch(CompanyConfig(name="M", ats="ashby", slug="m"))
+    assert job.location == "Mercor HQ, 181 Fremont Street, United States | Toronto, Canada | New York City"

@@ -3,7 +3,8 @@
 Config: ``slug`` = Workable account subdomain (apply.workable.com/<slug>).
 
 ``?details=true`` returns the whole (small) board with descriptions in a single
-request; the widget has no search, so there is no pagination.
+request; the widget has no search, so there is no pagination. A posting open in
+several places is repeated under one shortcode, once per place.
 """
 
 from __future__ import annotations
@@ -26,6 +27,15 @@ def _parse_date(value) -> datetime | None:
     return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
 
 
+def _places(j: dict) -> list[str]:
+    rows = [(j.get("city"), j.get("state"), j.get("country")),
+            *((x.get("city"), x.get("region"), x.get("country")) for x in j.get("locations") or [])]
+    places = [", ".join(filter(None, r)) for r in rows if any(r)]
+    if j.get("telecommuting"):
+        return [f"{p} (Remote)" for p in places] or ["Remote"]
+    return places
+
+
 @register
 class WorkableAdapter(Adapter):
     ats = "workable"
@@ -37,23 +47,25 @@ class WorkableAdapter(Adapter):
             self.client, "GET", BASE.format(slug=company.slug), params={"details": "true"}
         )
         resp.raise_for_status()
-        seen: set[str] = set()
-        jobs: list[Job] = []
-        for j in resp.json().get("jobs") or []:
+        postings: dict[str, list[dict]] = {}
+        rows = resp.json().get("jobs")
+        if not isinstance(rows, list):
+            raise ValueError(f"{company.name}: workable payload has no job list")
+        for j in rows:
             sc = str(j.get("shortcode") or "")
-            if not sc or sc in seen:
-                continue
-            seen.add(sc)
-            parts = [j.get("city"), j.get("state"), j.get("country")]
-            location = ", ".join(x for x in parts if x) or None
-            if j.get("telecommuting"):
-                location = f"{location} (Remote)" if location else "Remote"
+            if not sc or not j.get("title"):
+                raise ValueError(f"{company.name}: workable job has no shortcode or title")
+            postings.setdefault(sc, []).append(j)
+        jobs: list[Job] = []
+        for sc, entries in postings.items():
+            j = entries[0]
+            location = " | ".join(dict.fromkeys(p for e in entries for p in _places(e))) or None
             jobs.append(
                 Job(
                     source=self.ats,
                     company=company.name,
                     external_id=sc,
-                    title=j.get("title", ""),
+                    title=j["title"],
                     location=location,
                     department=j.get("department") or None,
                     employment_type=j.get("employment_type"),

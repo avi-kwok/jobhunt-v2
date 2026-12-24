@@ -14,17 +14,21 @@ from datetime import datetime
 import httpx
 
 from ..models import CompanyConfig, Job
-from .base import Adapter, html_to_text, register, request_with_retry
+from .base import Adapter, BotChallenge, html_to_text, register, request_with_retry
 
 MAX_DETAILS = 15
 INTERN_RE = re.compile(r"\bintern(ship)?s?\b|co-?op|student|new[ -]grad", re.I)
 
 
-def _location(loc: dict | None, remote) -> str | None:
-    loc = loc or {}
-    parts = [p for p in (loc.get("city"), loc.get("state")) if p]
-    text = ", ".join(parts)
-    if remote and str(remote) not in ("0", "False", "false"):
+def _location(row: dict) -> str | None:
+    loc = row.get("location") or {}
+    parts = [loc.get("city"), loc.get("state")]
+    if not any(parts):
+        ats = row.get("atsLocation") or {}
+        parts = [ats.get("city"), ats.get("state"), ats.get("country")]
+    text = ", ".join(filter(None, parts))
+    remote = row.get("isRemote")
+    if str(row.get("locationType")) == "1" or (remote and str(remote) not in ("0", "False", "false")):
         text = f"Remote, {text}" if text else "Remote"
     return text or None
 
@@ -44,6 +48,7 @@ class BambooHRAdapter(Adapter):
         jobs: list[Job] = []
         seen: set[str] = set()
         details = 0
+        challenge: BotChallenge | None = None
         for it in rows:
             jid = str(it.get("id"))
             if jid in seen:
@@ -52,7 +57,7 @@ class BambooHRAdapter(Adapter):
             title = it.get("jobOpeningName", "")
             description = None
             posted = None
-            if INTERN_RE.search(title) and details < MAX_DETAILS:
+            if INTERN_RE.search(title) and details < MAX_DETAILS and not challenge:
                 details += 1
                 try:
                     r = request_with_retry(self.client, "GET", f"{base}/{jid}/detail")
@@ -61,6 +66,8 @@ class BambooHRAdapter(Adapter):
                     description = html_to_text(op.get("description"))
                     if op.get("datePosted"):
                         posted = datetime.fromisoformat(op["datePosted"])
+                except BotChallenge as exc:
+                    challenge = exc
                 except (httpx.HTTPError, ValueError):
                     pass
             jobs.append(
@@ -69,7 +76,7 @@ class BambooHRAdapter(Adapter):
                     company=company.name,
                     external_id=jid,
                     title=title,
-                    location=_location(it.get("location"), it.get("isRemote")),
+                    location=_location(it),
                     department=it.get("departmentLabel"),
                     employment_type=it.get("employmentStatusLabel"),
                     url=f"{base}/{jid}",
@@ -77,4 +84,7 @@ class BambooHRAdapter(Adapter):
                     posted_at=posted,
                 )
             )
+        if challenge:
+            challenge.partial = jobs
+            raise challenge
         return jobs

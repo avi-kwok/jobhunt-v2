@@ -10,9 +10,9 @@ Strategy (2 + up to MAX_DETAILS requests per scan):
    (intern|co-op|student|new grad). Everything else is skipped, so a 600-job board
    yields a few dozen candidates.
 2. For the newest MAX_DETAILS candidates, GET the posting page (>=1 s apart) and read
-   the JSON-LD for the exact title, location, description and datePosted. If a detail
-   request fails or is challenged (non-200) we stop fetching details and fall back to
-   slug-derived title/location for the rest — we never retry around a block.
+   the JSON-LD for the exact title, location, description and datePosted. A 404 or 410
+   drops that posting; any other failure or challenge stops detail fetches and the rest get
+   slug-derived title/location — we never retry around a block.
 
 Config mapping: ``host`` = careers hostname (e.g. ``jobs.intuit.com``); it is also the
 per-host politeness key. ``slug`` unused.
@@ -56,7 +56,7 @@ def _dt(value) -> datetime | None:
 def _ld_posting(html: str) -> dict | None:
     for m in _LD_RE.finditer(html):
         try:
-            data = json.loads(m.group(1))
+            data = json.loads(m.group(1), strict=False)
         except ValueError:
             continue
         if isinstance(data, dict) and data.get("@type") == "JobPosting":
@@ -102,6 +102,8 @@ class RadancyAdapter(Adapter):
                 except httpx.HTTPError:
                     fetch_details = False
                 else:
+                    if r.status_code in (404, 410):
+                        continue
                     if r.status_code == 200:
                         ld = _ld_posting(r.text)
                     else:
@@ -127,7 +129,7 @@ class RadancyAdapter(Adapter):
             if not m or not _INTERN_SLUG_RE.search(m.group(2)):
                 continue
             found.setdefault(m.group(4), (m.group(4), url, m.group(1), m.group(2)))
-        if locs and not job_urls and root.tag.endswith("urlset"):
+        if locs and not job_urls:
             raise ValueError("sitemap has URLs but no /job/ postings (layout changed?)")
         # newest first (ids grow over time) so the detail cap covers fresh postings
         return sorted(found.values(), key=lambda c: int(c[0]), reverse=True)

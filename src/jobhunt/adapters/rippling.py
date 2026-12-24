@@ -79,7 +79,7 @@ class RipplingAdapter(Adapter):
                     company=company.name,
                     external_id=jid,
                     title=title,
-                    location=" | ".join(locs.get(jid, [])) or None,
+                    location=" | ".join(sorted(locs.get(jid, []))) or None,
                     department=(it.get("department") or {}).get("label"),
                     employment_type=etype,
                     url=it.get("url") or f"https://ats.rippling.com/{company.slug}/jobs/{jid}",

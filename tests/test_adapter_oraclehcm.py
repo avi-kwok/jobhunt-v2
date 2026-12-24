@@ -82,3 +82,47 @@ def test_http_error_propagates():
 def test_missing_config():
     with pytest.raises(ValueError):
         OracleHcmAdapter(client=httpx.Client()).fetch(CompanyConfig(name="x"))
+
+
+@respx.mock
+def test_secondary_locations_are_kept(monkeypatch):
+    # trimmed from hdks.fa.ca2.oraclecloud.com, site Careers-Definity
+    monkeypatch.setattr(oraclehcm, "SEARCH_TERMS", ("intern",))
+    fix = json.loads((Path(__file__).parent / "fixtures/oraclehcm/multi_location.json").read_text())
+    route = respx.get(URL).mock(return_value=httpx.Response(200, json=fix))
+    many, one = OracleHcmAdapter(client=httpx.Client()).fetch(CO)
+    assert route.call_count == 1
+    assert route.calls[0].request.url.params["expand"] == "requisitionList.secondaryLocations"
+    reqs = fix["items"][0]["requisitionList"]
+    assert many.location == " | ".join(
+        [reqs[0]["PrimaryLocation"], *(s["Name"] for s in reqs[0]["secondaryLocations"])])
+    assert many.location.count(" | ") >= 3
+    assert one.location == reqs[1]["PrimaryLocation"]
+
+
+@pytest.mark.parametrize("payload", [
+    {}, {"error": "x"}, {"items": None},
+    {"items": [{"requisitionList": [{"Title": "Software Intern"}]}]},
+    {"items": [{"requisitionList": [{"Id": "1", "Title": None}]}]},
+    {"items": [{"requisitionList": [{"Id": "1", "Title": ""}]}]},
+])
+@respx.mock
+def test_malformed_payload_raises(payload):
+    respx.get(URL).mock(return_value=httpx.Response(200, json=payload))
+    with pytest.raises(ValueError):
+        OracleHcmAdapter(client=httpx.Client()).fetch(CO)
+
+
+@pytest.mark.parametrize("item", [{}, {"TotalJobsCount": 3}, {"requisitionList": None}])
+@respx.mock
+def test_item_without_requisition_list_raises(item):
+    respx.get(URL).mock(return_value=httpx.Response(200, json={"items": [item]}))
+    with pytest.raises(ValueError, match="requisitionList"):
+        OracleHcmAdapter(client=httpx.Client()).fetch(CO)
+
+
+@pytest.mark.parametrize("payload", [{"items": []}, {"items": [{"requisitionList": []}]}])
+@respx.mock
+def test_empty_board(payload):
+    respx.get(URL).mock(return_value=httpx.Response(200, json=payload))
+    assert OracleHcmAdapter(client=httpx.Client()).fetch(CO) == []

@@ -19,6 +19,18 @@ def _parse_dt(value) -> datetime | None:
         return None
 
 
+def _location(job: dict) -> str | None:
+    places: dict[str, None] = {}
+    for place in [job, *(job.get("secondaryLocations") or [])]:
+        label: str = place.get("location") or ""
+        address: dict = place.get("address") or {}
+        country: str = (address.get("postalAddress") or address).get("addressCountry") or ""
+        if label and country.lower() not in label.lower():
+            label = f"{label}, {country}"
+        places[label] = None
+    return " | ".join(filter(None, places)) or None
+
+
 @register
 class AshbyAdapter(Adapter):
     ats = "ashby"
@@ -44,8 +56,8 @@ class AshbyAdapter(Adapter):
                     company=company.name,
                     external_id=external_id,
                     title=j.get("title", ""),
-                    location=j.get("location"),
-                    department=j.get("departmentName"),
+                    location=_location(j),
+                    department=j.get("department"),
                     employment_type=j.get("employmentType"),
                     url=j.get("jobUrl", ""),
                     description=description,
