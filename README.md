@@ -3,7 +3,7 @@
 A continuation of [jobhunt v1](https://github.com/avi-kwok/jobhunt), my personal internship scanner.
 v2 turns it into a free service: paste a Discord webhook URL on the website and get software
 engineering (and adjacent) internship and co-op alerts for Canada and the US in that channel.
-No LLM, no accounts, $0 to run.
+No accounts. Rules decide what is a match; a small model (Claude Haiku) reviews titles that match a role and pass the other checks, under per-scan call caps and a $0.25 daily spend cap. If a cap is hit, the rules decide.
 
 ## Subscribe
 

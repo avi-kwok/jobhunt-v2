@@ -98,8 +98,8 @@ echo 'Unattended-Upgrade::Automatic-Reboot "true";' | sudo tee /etc/apt/apt.conf
 curl -fsSL https://raw.githubusercontent.com/avi-kwok/jobhunt-v2/main/deploy/v2/worker-setup.sh | bash
 ```
 
-   It installs Python 3.11+, the PGDG `postgresql-client`, clones the repo to `~/jobhunt-v2`,
-   builds `.venv`, creates `~/jobhunt-v2/.env` (mode 600) if missing, and installs the crontab.
+   It installs the PGDG `postgresql-client`, clones the repo to `~/jobhunt-v2`,
+   builds `.venv` from a standalone CPython installed with uv (it refuses a distribution Python), creates `~/jobhunt-v2/.env` (mode 600) if missing, and installs the crontab.
    Re-run it any time to update code; it never overwrites `.env`.
 4. Fill `~/jobhunt-v2/.env` (`nano`):
    - `DATABASE_URL` = the **session pooler** URL (5432)
@@ -170,7 +170,7 @@ with a private manage link appears in that channel. Open it and press **Activate
   pauses, halted) and shows "degraded: workday scan stale" when the lane's last scan is over 3 h old or missing;
   `jobhunt doctor` has a "workday scan" row (PASS, or WARN when stale). Admin pings from a lane scan end with
   ` [workday]`. To change the Workday cadence, edit the cron line in `deploy/v2/worker-setup.sh` and re-run it
-  (`7 * * * *` = hourly). The `--ats` scan has its own soft deadline, `politeness.ats_scan_deadline_seconds` (2400 s), below its cron `timeout 3300`; a pass killed by the timeout still keeps the postings it already fetched (stored one commit per company; a later scan tags them through `classify_untagged`), but loses that pass's alerts and its history and outcome lines. The database and the daily LLM budget file (`logs/llm_usage.json`) are shared.
+  (`7 * * * *` = hourly). The `--ats` scan has its own soft deadline, `politeness.ats_scan_deadline_seconds` (2400 s), below its cron `timeout 3300`; a pass killed by the timeout still keeps the postings it already fetched (stored one commit per company; a later scan tags them through `classify_untagged` once they are over an hour old), but loses that pass's alerts and its history and outcome lines. The database and the daily LLM budget file (`logs/llm_usage.json`) are shared.
 - **Pause the worker**: `crontab -l | sed '/^# BEGIN jobhunt-v2/,/^# END jobhunt-v2/{/^[*0-9]/s/^/#PAUSED /;}' | crontab -`
   comments the job lines (markers stay). Re-running `worker-setup.sh` restores them. A running scan finishes
   (or is killed by `timeout 1800`).
@@ -219,7 +219,7 @@ Off by default. Web (Vercel) env only; the worker needs nothing.
 - **Kill switch / disable**: set `INGEST_ENABLED=false` (or delete it) and redeploy; the route returns 503.
   Already-stored postings still go through the next scans normally.
 - **Rotate**: set a new `INGEST_SECRET`, redeploy, give it to the pipeline. The old one stops working at once.
-- Ingested postings are stored untagged (`source = muse-pipeline`); the next worker scan classifies
+- Ingested postings are stored untagged (`source = muse-pipeline`); a worker scan over an hour later classifies
   them (up to 500 per scan) and delivers matches. Nothing delivers until the worker runs.
 
 ## Update notes (what subscribers hear after a push)
@@ -291,7 +291,8 @@ and clears the entry. Scan history keeps the evidence (`failures[host].cf_mitiga
 - Scans keep hitting the deadline (`deadline_hit` in the dashboard): raise `max_workers` (hosts differ) or lower
   the delays only if the Hosts table shows zero 429s. Keep `scan_deadline_seconds` below `timeout 1800`
   and `ats_scan_deadline_seconds` below `timeout 3300` with margin for in-flight fetches, classification and delivery
-  (and below `schedule.max_run_seconds` minus 2 min if that watchdog is on; the scan clamps itself).
+  (a regular scan also clamps itself to `schedule.max_run_seconds` minus 2 min if that watchdog is on; a scan started
+  with `--ats` is not clamped, so keep `ats_scan_deadline_seconds` below the watchdog yourself).
 
 ## 10. LLM tie-break for ambiguous titles (optional)
 
@@ -313,7 +314,7 @@ chmod 600 .env
 .venv/bin/jobhunt doctor    # row "LLM tie-break" -> enabled (key set)
 ```
 
-- **Caps** (`criteria.llm_tiebreak` in `config.yaml`): `max_calls_per_scan: 50`, `daily_usd_cap: 0.25`
+- **Caps** (`criteria.llm_tiebreak` in `config.yaml`): `max_calls_per_scan: 100`, `daily_usd_cap: 0.25`
   (UTC day). Spend = `response.usage` tokens x $0.10 / $0.50 per 1M (input / output), kept in
   `logs/llm_usage.json`. When a cap is reached, or on any API error, timeout (20 s, 1 retry), refusal or
   malformed answer, the rules decide that posting and the scan goes on.

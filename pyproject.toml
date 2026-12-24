@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "jobhunt"
 version = "0.1.0"
-description = "Personal CLI: scan first-party ATS boards for SWE internships and tailor resumes."
+description = "Discord alerts for software internship and co-op postings, scanned from first-party ATS boards."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }

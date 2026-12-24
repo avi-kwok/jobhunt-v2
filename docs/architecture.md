@@ -1,7 +1,7 @@
 # jobhunt v2 architecture (current state)
 
 Goal: a user gives a Discord webhook URL; jobhunt sends them SWE-and-adjacent internship/co-op
-alerts for Canada and the US. No LLM anywhere. Running cost target: $0.
+alerts for Canada and the US. Rules decide; a small model (Claude Haiku) reviews role-matching titles, capped per scan and at $0.25 a day, and the rules decide when a cap is hit. Running cost target: $0 plus that daily cap.
 
 Components: the website (FastAPI on Vercel, `src/jobhunt/web/`), the worker (cron on an Oracle
 Always Free VM, `deploy/v2/`) and one Supabase free Postgres they share. First deploy and
@@ -88,6 +88,10 @@ Each scan also appends one line to `logs/company_outcomes.jsonl` (14 days kept):
 (`JOBHUNT_ORIGIN`), lane, and per company a state (`ok`, `challenge`, `429`, `err:<class>`, `halt_*`,
 `skip_*`) with its job count. `logs/company_last_ok.json` holds when each company was last read OK.
 
+A scan in which a host refused a request (429, 403 or a bot challenge) also appends one line to
+`logs/refusals.jsonl` (5 days kept): every request sent to that host in the scan, in order, with its
+time, gap, duration, status and rate-limit headers. No cookies or bodies; secrets in URLs are masked.
+
 ## Coverage: subsidiary aliases and the Simplify fallback
 
 - `covered_by: <Parent>` on a `config.yaml` company marks a subsidiary whose postings already
@@ -118,6 +122,11 @@ Each scan also appends one line to `logs/company_outcomes.jsonl` (14 days kept):
   as midnight UTC. `matcher.is_fresh` treats an exactly-midnight UTC `posted_at` as the whole day:
   the freshness window runs from the end of that day. Before Nov 2026 it ran from midnight, so
   anything first seen after 06:00 UTC on its posting day was stored as stale and never alerted.
+- **Single-company and small-platform adapters.** `shopify`, `lucidvision` and `oneqbit` read one
+  company's careers page (1QBit with the 10 s crawl delay its robots.txt asks for); `teamtailor` reads
+  the public `/jobs.rss` feed; `humi` reads one `applytojobs.ca` page. Each raises on a cut-off or
+  changed page instead of returning a short list.
+- **SuccessFactors** searches are sorted newest first, so the 250-row cap per search drops only old rows.
 - The body and ETag are cached in `logs/simplify_cache.json` / `.etag`; the fetch is conditional
   (`If-None-Match`, 304 reuses the cache). A failed fetch raises; stale data is never served silently.
 
@@ -225,7 +234,7 @@ caps, https-only URL without userinfo (`ingest.py`); 60 requests/hour through `d
 The web request only inserts the posting untagged with `source = muse-pipeline` and uid
 `muse-pipeline:<company>:<sha256(normalized url incl. query)[:32]>`; the client's `country`/`level` are validated
 but never used for delivery. The worker's `pipeline.classify_untagged` (each scan, after ingest) tags
-postings without a `posting_tags` row with the same freshness gate and rules as scanner postings, so
+postings that have had no `posting_tags` row for over an hour (so a running scan's own postings are left to it) with the same freshness gate and rules as scanner postings, so
 matching then delivers them normally. Dedup: same uid, or a stored posting whose `url` equals the
 original or a normalized variant (http/https, trailing slash). Limitation: a job under a genuinely
 different URL form (other host, reordered or extra query params) is not caught. The query string is
