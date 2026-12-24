@@ -346,11 +346,17 @@ def insert_posting(conn: Conn, job: Job, seen_at: str | None = None) -> bool:
     return cur.rowcount == 1
 
 
-def untagged_postings(conn: Conn, limit: int) -> list[Job]:
-    """Oldest postings with no posting_tags row (e.g. pushed by POST /ingest/posting)."""
+# longer than any scan lives (longest cron timeout is 3300 s); younger rows may be mid-scan
+UNTAGGED_MIN_AGE = timedelta(hours=1)
+
+
+def untagged_postings(conn: Conn, limit: int, now: datetime | None = None) -> list[Job]:
+    """Oldest postings with no posting_tags row for over UNTAGGED_MIN_AGE (e.g. a dead scan's)."""
+    cutoff = to_iso((now or datetime.now(timezone.utc)) - UNTAGGED_MIN_AGE)
     rows = conn.execute(
         "SELECT p.* FROM postings p LEFT JOIN posting_tags t ON t.uid = p.uid "
-        "WHERE t.uid IS NULL ORDER BY p.first_seen_at LIMIT ?", (limit,)
+        "WHERE t.uid IS NULL AND p.first_seen_at < ? ORDER BY p.first_seen_at LIMIT ?",
+        (cutoff, limit),
     ).fetchall()
     return [job_from_row(r) for r in rows]
 

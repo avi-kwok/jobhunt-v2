@@ -13,6 +13,7 @@ from conftest import PG_URL, hook_url, make_sub
 from fastapi.testclient import TestClient
 
 from jobhunt import db, ingest, pipeline
+from jobhunt.classify import Classification
 from jobhunt.config import load_config
 from jobhunt.models import Job
 from jobhunt.web import app as web
@@ -254,6 +255,11 @@ def _ingest(client, **over):
     return r.json()["posting_id"]
 
 
+def _later():
+    """A worker clock past the one-hour wait before untagged postings are picked up."""
+    return datetime.now(timezone.utc) + timedelta(hours=2)
+
+
 def _tags(conn, uid):
     r = conn.execute("SELECT * FROM posting_tags WHERE uid=?", (uid,)).fetchone()
     return db.tags_from_row(r) if r else None
@@ -275,10 +281,10 @@ def test_worker_classifies_and_delivers_to_matching_subscriber(client, conn, cfg
              activated_at=datetime.now(timezone.utc) - timedelta(days=1))
     uid = _ingest(client)
     assert _tags(conn, uid) is None and _deliver_all(cfg, conn) == [0]
-    assert pipeline.classify_untagged(cfg, conn) == 1
+    assert pipeline.classify_untagged(cfg, conn, now=_later()) == 1
     t = _tags(conn, uid)
     assert t.eligible and t.level == "internship" and "US" in t.countries
-    assert pipeline.classify_untagged(cfg, conn) == 0  # nothing left
+    assert pipeline.classify_untagged(cfg, conn, now=_later()) == 0  # nothing left
     assert _deliver_all(cfg, conn) == [1]
     embeds = json.loads(route.calls[0].request.content)["embeds"]
     assert "Software Engineer Intern" in embeds[0]["title"]
@@ -291,7 +297,7 @@ def test_worker_respects_subscriber_prefs(client, conn, cfg):
     make_sub(conn, 1, countries=("CA",), levels=("internship",),
              activated_at=datetime.now(timezone.utc) - timedelta(days=1))
     _ingest(client)
-    pipeline.classify_untagged(cfg, conn)
+    pipeline.classify_untagged(cfg, conn, now=_later())
     assert _deliver_all(cfg, conn) == [0]
 
 
@@ -301,7 +307,7 @@ def test_stale_ingested_posting_tagged_stale_not_delivered(client, conn, cfg):
     make_sub(conn, 1, activated_at=datetime.now(timezone.utc) - timedelta(days=3))
     old = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
     uid = _ingest(client, posted_at=old)
-    pipeline.classify_untagged(cfg, conn)
+    pipeline.classify_untagged(cfg, conn, now=_later())
     t = _tags(conn, uid)
     assert not t.eligible and t.reject_reason == pipeline.STALE_REASON
     assert _deliver_all(cfg, conn) == [0]
@@ -314,7 +320,7 @@ def test_date_only_posted_at_yesterday_is_delivered(client, conn, cfg):
     make_sub(conn, 1, activated_at=datetime.now(timezone.utc) - timedelta(days=3))
     day = (datetime.now(timezone.utc) - timedelta(days=1)).date().isoformat()
     uid = _ingest(client, posted_at=day)
-    pipeline.classify_untagged(cfg, conn)
+    pipeline.classify_untagged(cfg, conn, now=_later())
     assert _tags(conn, uid).eligible and _deliver_all(cfg, conn) == [1]
 
 
@@ -323,14 +329,14 @@ def test_pm_title_stored_but_rejected_by_rules(client, conn, cfg):
     respx.post(hook_url(1)).mock(return_value=httpx.Response(204))
     make_sub(conn, 1, activated_at=datetime.now(timezone.utc) - timedelta(days=1))
     uid = _ingest(client, title="Product Manager Intern", apply_url="https://x.example/pm")
-    pipeline.classify_untagged(cfg, conn)
+    pipeline.classify_untagged(cfg, conn, now=_later())
     assert count(conn) == 1 and not _tags(conn, uid).eligible
     assert _deliver_all(cfg, conn) == [0]
 
 
 def test_client_level_and_country_not_trusted(client, conn, cfg):
     uid = _ingest(client, title="Senior Software Engineer Intern", level="intern", country="US")
-    pipeline.classify_untagged(cfg, conn)
+    pipeline.classify_untagged(cfg, conn, now=_later())
     assert not _tags(conn, uid).eligible
 
 
@@ -339,8 +345,8 @@ def test_classify_untagged_is_bounded(conn, cfg):
                 title="Software Engineer Intern", url=f"https://x.example/{i}", location="Toronto, ON")
             for i in range(7)]
     db.insert_new_postings(conn, jobs)
-    assert pipeline.classify_untagged(cfg, conn, limit=5) == 5
-    assert pipeline.classify_untagged(cfg, conn, limit=5) == 2
+    assert pipeline.classify_untagged(cfg, conn, limit=5, now=_later()) == 5
+    assert pipeline.classify_untagged(cfg, conn, limit=5, now=_later()) == 2
 
 
 def test_normalize_url():
@@ -348,3 +354,18 @@ def test_normalize_url():
     assert n("HTTPS://Ex.com:443/a/b/?q=1#f") == "https://ex.com/a/b?q=1"
     assert n("https://ex.com:8443/a") == "https://ex.com:8443/a"
     assert n("https://ex.com/") == "https://ex.com"
+
+
+def test_classify_untagged_leaves_a_running_scans_new_postings(conn, cfg):
+    # another process has inserted these through ingest and not yet classified them
+    def mk(i):
+        return Job(source="workday", company="Acme", external_id=str(i), title="Software Engineer Intern",
+                   url=f"https://acme.wd1.myworkdayjobs.com/en-US/site/job/{i}", location="2 Locations")
+    now = datetime.now(timezone.utc)
+    db.insert_new_postings(conn, [mk(0)], seen_at=db.to_iso(now - timedelta(days=2)))  # board is known
+    db.upsert_tags_many(conn, [(mk(0).uid, Classification(eligible=False, reject_reason="x", rules_version=1))])
+    new = pipeline.ingest(cfg, conn, [], cfg.companies[:1], fetch=lambda c, e: [mk(0), mk(1)], now=now)
+    assert len(new) == 1
+    assert pipeline.classify_untagged(cfg, conn, now=now + timedelta(minutes=45)) == 0
+    assert _tags(conn, new[0].uid) is None
+    assert pipeline.classify_untagged(cfg, conn, now=now + timedelta(hours=2)) == 1  # scan died
