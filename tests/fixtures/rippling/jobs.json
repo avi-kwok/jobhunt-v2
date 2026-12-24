@@ -1,0 +1,54 @@
+[
+ {
+  "uuid": "a1",
+  "name": "Software Engineer Intern",
+  "department": {
+   "id": "Eng",
+   "label": "Eng"
+  },
+  "url": "https://ats.rippling.com/ex/jobs/a1",
+  "workLocation": {
+   "label": "Toronto",
+   "id": "Toronto"
+  }
+ },
+ {
+  "uuid": "a1",
+  "name": "Software Engineer Intern",
+  "department": {
+   "id": "Eng",
+   "label": "Eng"
+  },
+  "url": "https://ats.rippling.com/ex/jobs/a1",
+  "workLocation": {
+   "label": "Remote",
+   "id": "Remote"
+  }
+ },
+ {
+  "uuid": "a2",
+  "name": "Director, Sales",
+  "department": {
+   "id": "Eng",
+   "label": "Eng"
+  },
+  "url": "https://ats.rippling.com/ex/jobs/a2",
+  "workLocation": {
+   "label": "Ottawa",
+   "id": "Ottawa"
+  }
+ },
+ {
+  "uuid": "a3",
+  "name": "Marketing Co-op",
+  "department": {
+   "id": "Eng",
+   "label": "Eng"
+  },
+  "url": "https://ats.rippling.com/ex/jobs/a3",
+  "workLocation": {
+   "label": "Montreal",
+   "id": "Montreal"
+  }
+ }
+]

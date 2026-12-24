@@ -30,7 +30,7 @@ _FIXED_HOSTS = {
     "workable": "apply.workable.com",
     "apple": "jobs.apple.com",
     "ibm": "www-api.ibm.com",
-    "rippling": "ats.rippling.com",
+    "rippling": "api.rippling.com",
     "gem": "api.gem.com",
     "jobvite": "jobs.jobvite.com",
     "deel": "jobs.deel.com",

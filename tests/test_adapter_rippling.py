@@ -6,10 +6,12 @@ import pytest
 import respx
 
 import jobhunt.adapters.rippling as rp
+from jobhunt import scheduler
+from jobhunt.adapters.base import BotChallenge
 from jobhunt.models import CompanyConfig
 
 FIX = Path(__file__).parent / "fixtures" / "rippling"
-URL = "https://ats.rippling.com/api/v2/board/ex/jobs"
+URL = "https://api.rippling.com/platform/api/ats/v1/board/ex/jobs"
 CO = CompanyConfig(name="Ex", ats="rippling", slug="ex")
 
 
@@ -21,13 +23,9 @@ def run():
     return rp.RipplingAdapter(httpx.Client()).fetch(CO)
 
 
-def pages(request):
-    return httpx.Response(200, json=fx("page1.json" if request.url.params["page"] == "1" else "page0.json"))
-
-
 @respx.mock
-def test_parse_paginate_dedupe_merge_locations():
-    respx.get(URL).mock(side_effect=pages)
+def test_parse_dedupe_merge_locations():
+    respx.get(URL).mock(return_value=httpx.Response(200, json=fx("jobs.json")))
     respx.get(f"{URL}/a1").mock(return_value=httpx.Response(200, json=fx("detail.json")))
     respx.get(f"{URL}/a3").mock(return_value=httpx.Response(404))
     jobs = {j.external_id: j for j in run()}
@@ -42,14 +40,43 @@ def test_parse_paginate_dedupe_merge_locations():
 
 
 @respx.mock
-def test_page_cap_and_detail_cap(monkeypatch):
-    monkeypatch.setattr(rp, "MAX_PAGES", 3)
-    monkeypatch.setattr(rp, "MAX_DETAILS", 0)
-    body = fx("page0.json")
-    body["totalPages"] = 99
-    route = respx.get(URL).mock(return_value=httpx.Response(200, json=body))
+def test_detail_cap(monkeypatch):
+    monkeypatch.setattr(rp, "MAX_DETAILS", 1)
+    respx.get(URL).mock(return_value=httpx.Response(200, json=fx("jobs.json")))
+    a1 = respx.get(f"{URL}/a1").mock(return_value=httpx.Response(200, json=fx("detail.json")))
+    a3 = respx.get(f"{URL}/a3").mock(return_value=httpx.Response(404))
     run()
-    assert route.call_count == 3
+    assert (a1.call_count, a3.call_count) == (1, 0)
+
+
+@respx.mock
+def test_null_department_and_location():
+    row = {"uuid": "b1", "name": "Director", "department": None, "url": None, "workLocation": None}
+    respx.get(URL).mock(return_value=httpx.Response(200, json=[row]))
+    [j] = run()
+    assert j.department is None and j.location is None
+    assert j.url == "https://ats.rippling.com/ex/jobs/b1"
+
+
+@respx.mock
+def test_non_list_payload_raises():
+    respx.get(URL).mock(return_value=httpx.Response(200, json={"items": []}))
+    with pytest.raises(ValueError, match="not a list"):
+        run()
+
+
+@respx.mock
+def test_bot_challenge_is_not_retried():
+    route = respx.get(URL).mock(
+        return_value=httpx.Response(403, headers={"cf-mitigated": "challenge"})
+    )
+    with pytest.raises(BotChallenge):
+        run()
+    assert route.call_count == 1
+
+
+def test_host_key_matches_base():
+    assert scheduler.host_key(CO) == httpx.URL(rp.BASE).host
 
 
 @respx.mock

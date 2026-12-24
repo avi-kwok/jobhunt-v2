@@ -1,10 +1,12 @@
 """Rippling ATS adapter — public board API, no auth.
 
 Config mapping: `slug` = board slug in ats.rippling.com/<slug>/jobs (e.g. "freshbooks",
-"d-wave-quantum", "dialogue-en"). Board host is always ats.rippling.com.
+"d-wave-quantum", "dialogue-en"). API requests go to api.rippling.com rather than
+ats.rippling.com because Cloudflare challenges requests to the latter; public posting URLs
+stay on ats.rippling.com.
 
-The list endpoint has no search, so we page the whole board (pageSize=100, hard page cap).
-It returns one row per (job, location); rows are merged by job id. Descriptions/dates only
+The list endpoint returns the whole board as one array, with no search or paging, and one
+row per (job, location); rows are merged by job id. Descriptions/dates only
 exist on the per-job detail call, so we fetch it just for intern-like titles, capped.
 """
 
@@ -18,9 +20,7 @@ import httpx
 from ..models import CompanyConfig, Job
 from .base import Adapter, html_to_text, register, request_with_retry
 
-BASE = "https://ats.rippling.com/api/v2/board/{slug}/jobs"
-PAGE_SIZE = 100
-MAX_PAGES = 10
+BASE = "https://api.rippling.com/platform/api/ats/v1/board/{slug}/jobs"
 MAX_DETAILS = 15
 INTERN_RE = re.compile(r"\bintern(ship)?s?\b|co-?op|student|new[ -]grad", re.I)
 
@@ -40,23 +40,19 @@ class RipplingAdapter(Adapter):
         if not company.slug:
             raise ValueError(f"{company.name}: rippling adapter needs a slug")
         url = BASE.format(slug=company.slug)
+        resp = request_with_retry(self.client, "GET", url)
+        resp.raise_for_status()
+        data = resp.json()
+        if not isinstance(data, list):
+            raise ValueError(f"{company.name}: unexpected rippling payload (not a list)")
         rows: dict[str, dict] = {}
         locs: dict[str, list[str]] = {}
-        for page in range(MAX_PAGES):
-            resp = request_with_retry(
-                self.client, "GET", url, params={"page": page, "pageSize": PAGE_SIZE}
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            for it in data.get("items") or []:
-                jid = str(it.get("id"))
-                rows.setdefault(jid, it)
-                for loc in it.get("locations") or []:
-                    name = loc.get("name")
-                    if name and name not in locs.setdefault(jid, []):
-                        locs[jid].append(name)
-            if page + 1 >= (data.get("totalPages") or 0):
-                break
+        for it in data:
+            jid = str(it.get("uuid"))
+            rows.setdefault(jid, it)
+            name = (it.get("workLocation") or {}).get("label")
+            if name and name not in locs.setdefault(jid, []):
+                locs[jid].append(name)
 
         jobs: list[Job] = []
         details = 0
@@ -84,7 +80,7 @@ class RipplingAdapter(Adapter):
                     external_id=jid,
                     title=title,
                     location=" | ".join(locs.get(jid, [])) or None,
-                    department=(it.get("department") or {}).get("name"),
+                    department=(it.get("department") or {}).get("label"),
                     employment_type=etype,
                     url=it.get("url") or f"https://ats.rippling.com/{company.slug}/jobs/{jid}",
                     description=description,
