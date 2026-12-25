@@ -42,6 +42,10 @@ operations: `docs/RUNBOOK.md`. History: `docs/v2-phase0.md`.
    stale (date-only `posted_at`), because a first whole listing surfaces old postings the term
    searches never fetched; otherwise the term searches. Every search stops at the first page
    that repeats postings (Workday ignores `offset` when a search has exactly 20 results).
+   A scheduled scan reads each whole-board site in full when its last completed full read is missing
+   or over 24 h old (`workday_full_reads.json` in the lane's logs folder). In between it stops after
+   the first page past page one on which every posting is at least 4 days old (an unknown age counts
+   as new). Seed and manually flagged scans always read in full.
    A Cloudflare bot challenge (`cf-mitigated: challenge`, usually HTTP 429 with an HTML body) is
    not a rate limit and is never retried: it fails the company at once, with no cooldown, no
    sequential re-run and no myworkdaysite.com fallback. The postings fetched before it are kept
@@ -87,6 +91,11 @@ first failed response per host); `health.py` computes the yellow admin alerts fr
 Each scan also appends one line to `logs/company_outcomes.jsonl` (14 days kept): the machine label
 (`JOBHUNT_ORIGIN`), lane, and per company a state (`ok`, `challenge`, `429`, `err:<class>`, `halt_*`,
 `skip_*`) with its job count. `logs/company_last_ok.json` holds when each company was last read OK.
+A scheduled scan tries a company whose last OK read is over 24 h old only in the first half of every
+third UTC hour (00, 03, ... 21) and records `skip_dead` otherwise. It skips none when no company was
+read in 24 h (a stopped worker). The heartbeat lists these companies under "Failing over 24 h".
+The request volume alert compares Workday with its 7-day peak (other platforms: median), because the
+daily full reads fall in the same few scans.
 
 A scan in which a host refused a request (429, 403 or a bot challenge) also appends one line to
 `logs/refusals.jsonl` (5 days kept): every request sent to that host in the scan, in order, with its

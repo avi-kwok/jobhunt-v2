@@ -170,7 +170,8 @@ with a private manage link appears in that channel. Open it and press **Activate
   pauses, halted) and shows "degraded: workday scan stale" when the lane's last scan is over 3 h old or missing;
   `jobhunt doctor` has a "workday scan" row (PASS, or WARN when stale). Admin pings from a lane scan end with
   ` [workday]`. To change the Workday cadence, edit the cron line in `deploy/v2/worker-setup.sh` and re-run it
-  (`7 * * * *` = hourly). The `--ats` scan has its own soft deadline, `politeness.ats_scan_deadline_seconds` (2400 s), below its cron `timeout 3300`; a pass killed by the timeout still keeps the postings it already fetched (stored one commit per company; a later scan tags them through `classify_untagged` once they are over an hour old), but loses that pass's alerts and its history and outcome lines. The database and the daily LLM budget file (`logs/llm_usage.json`) are shared.
+  (`7 * * * *` = hourly). Hourly scans read only the newest pages of whole-listed boards, with one full read per
+  site per day; to force a full read of every board, delete `logs/workday/workday_full_reads.json`. The `--ats` scan has its own soft deadline, `politeness.ats_scan_deadline_seconds` (2400 s), below its cron `timeout 3300`; a pass killed by the timeout still keeps the postings it already fetched (stored one commit per company; a later scan tags them through `classify_untagged` once they are over an hour old), but loses that pass's alerts and its history and outcome lines. The database and the daily LLM budget file (`logs/llm_usage.json`) are shared.
 - **Pause the worker**: `crontab -l | sed '/^# BEGIN jobhunt-v2/,/^# END jobhunt-v2/{/^[*0-9]/s/^/#PAUSED /;}' | crontab -`
   comments the job lines (markers stay). Re-running `worker-setup.sh` restores them. A running scan finishes
   (or is killed by `timeout 1800`).
@@ -271,6 +272,10 @@ replaces the 429 halt ping and the yellow warnings for those hosts. An ATS stopp
 limit is written to `logs/challenge_caution.json`; the next scan polls only half of its companies (deferred first)
 and clears the entry. Scan history keeps the evidence (`failures[host].cf_mitigated`, `challenge_stopped`).
 `Retry-After` (seconds or date, capped at 60 s) is always honored.
+
+**Failing companies.** A company not read OK for over 24 h is tried every 3 hours (`skip_dead` in
+`company_outcomes.jsonl` otherwise) and returns to every scan after one successful read. The heartbeat field
+"Failing over 24 h" names them. To try one sooner, run a scan with `--force`.
 
 **How to tell**
 - **Dashboard** (section 7): "Last scan" (duration, scanned/deferred/errored, breaker-tripped hosts) and the

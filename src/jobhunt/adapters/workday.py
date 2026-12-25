@@ -25,7 +25,9 @@ board; we narrow server-side first, two ways:
    carries ``postedOn``, we list the whole board (discovery page plus the following
    pages) instead of running 11 phrase searches. Postings older than
    ``WHOLE_BOARD_MAX_POSTED_DAYS`` get a date-only ``posted_at`` so they are stored as
-   stale and never alert.
+   stale and never alert. A scheduled scan reads each such site in full once every
+   ``FULL_READ_EVERY``; in between it stops after the first page past page one on which every
+   posting is at least ``EARLY_STOP_MIN_DAYS`` old.
 
 3. **Phrase searches (fallback).** If neither applies, or the company sets
    ``workday_facets: false`` in companies.resolved.yaml (escape hatch for boards
@@ -66,6 +68,7 @@ import httpx
 from ..models import CompanyConfig, Job
 from . import base
 from .base import BotChallenge, Adapter, html_to_text, make_client, register, request_with_retry
+from .simplify import _atomic_write
 
 JOBS_URL = "https://{tenant}.{wd}.myworkdayjobs.com/wday/cxs/{tenant}/{site}/jobs"
 JOB_BASE = "https://{tenant}.{wd}.myworkdayjobs.com/{site}"
@@ -139,6 +142,10 @@ SMALL_BOARD_MAX = 1000
 # Whole-board postings older than this are marked stale (see posted_days / _to_job).
 # It must exceed the longest expected scan outage, or postings published during an outage would be stored as stale on first sight.
 WHOLE_BOARD_MAX_POSTED_DAYS = 14
+# Boards list newest first apart from pinned jobs on page one and about a day of disorder.
+EARLY_STOP_MIN_DAYS = 4
+FULL_READ_EVERY = timedelta(hours=24)
+FULL_READS_FILE = "workday_full_reads.json"  # {"tenant/site": ISO time of the last completed full read}
 
 _RATE_LIMIT_COOLDOWN = 5.0
 _NON_JSON_RETRIES = 1  # extra attempts when a 200 response body is not JSON
@@ -255,7 +262,7 @@ class WorkdayAdapter(Adapter):
                 sites.append(extra)
 
         try:
-            return self._fetch_sites(company, sites, workers=SEARCH_CONCURRENCY)
+            jobs = self._fetch_sites(company, sites, workers=SEARCH_CONCURRENCY)
         except httpx.HTTPStatusError as exc:
             if isinstance(exc, BotChallenge) or exc.response is None or exc.response.status_code != 429:
                 raise  # a bot challenge is not a rate limit: any further request only adds to the block
@@ -266,7 +273,35 @@ class WorkdayAdapter(Adapter):
                 f"[workday] {company.name}: rate-limited, retrying sequentially",
                 file=sys.stderr,
             )
-            return self._fetch_sites(company, sites, workers=1)
+            jobs = self._fetch_sites(company, sites, workers=1)
+        self._record_full_reads()
+        return jobs
+
+    def _full_reads(self) -> dict:
+        try:
+            data = json.loads((self.state_dir / FULL_READS_FILE).read_text())
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _full_read_due(self, key: str) -> bool:
+        if self.state_dir is None:
+            return True
+        try:
+            age = datetime.now(timezone.utc) - datetime.fromisoformat(self._full_reads()[key])
+        except (KeyError, TypeError, ValueError):
+            return True
+        return not timedelta(0) <= age <= FULL_READ_EVERY
+
+    def _record_full_reads(self) -> None:
+        if self.state_dir is None or not self._read_in_full:
+            return
+        stamps = dict.fromkeys(self._read_in_full, datetime.now(timezone.utc).isoformat())
+        try:
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            _atomic_write(self.state_dir / FULL_READS_FILE, json.dumps({**self._full_reads(), **stamps}).encode())
+        except OSError as exc:
+            print(f"[workday] could not save {FULL_READS_FILE}: {exc}", file=sys.stderr)
 
     def _fetch_sites(self, company: CompanyConfig, sites: list[str], workers: int) -> list[Job]:
         """Fetch the primary site plus each extra site of the tenant; union deduped by uid.
@@ -280,6 +315,7 @@ class WorkdayAdapter(Adapter):
         jobs: list[Job] = []
         errors: list[Exception] = []
         primary_error: Exception | None = None
+        self._read_in_full: list[str] = []
         for i, site in enumerate(sites):
             try:
                 site_jobs = self._fetch_site(company, site, workers)
@@ -397,7 +433,12 @@ class WorkdayAdapter(Adapter):
         queries, whole = self.plan_queries(url, company)
         if whole is not None:
             (_, facets), = queries
-            return self._search(url, job_base, company, "", facets, first=whole)
+            key = f"{company.tenant}/{job_base.rsplit('/', 1)[1]}"  # both domains end with the site
+            full = self._full_read_due(key)
+            jobs = self._search(url, job_base, company, "", facets, first=whole, stop_old=not full)
+            if full:
+                self._read_in_full.append(key)
+            return jobs
         return self._run_queries(url, job_base, company, queries, workers=workers)
 
     def _run_queries(
@@ -448,6 +489,7 @@ class WorkdayAdapter(Adapter):
         term: str,
         facets: dict[str, list[str]] | None = None,
         first: dict | None = None,
+        stop_old: bool = False,
     ) -> list[Job]:
         """Paginate one search (searchText and/or appliedFacets) to exhaustion.
 
@@ -458,6 +500,8 @@ class WorkdayAdapter(Adapter):
 
         ``first`` is a whole-board discovery payload: its page is offset 0 (no request), its
         ``total`` ends the search, and postings get the stale guard (see ``_to_job``).
+        ``stop_old`` ends it after the first page past page one with no posting newer than
+        ``EARLY_STOP_MIN_DAYS`` (an unknown age counts as new).
         """
         jobs: list[Job] = []
         seen: set[str] = set()
@@ -490,6 +534,10 @@ class WorkdayAdapter(Adapter):
             for p in new:
                 jobs.append(self._to_job(p, job_base, company, whole_board=first is not None))
 
+            if stop_old and offset and all(
+                (posted_days(p.get("postedOn")) or 0) >= EARLY_STOP_MIN_DAYS for p in postings
+            ):
+                break
             offset += PAGE_LIMIT
             if len(postings) < PAGE_LIMIT:  # last (short) page — stop
                 break

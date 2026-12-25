@@ -10,6 +10,7 @@ import sys
 import time
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 
 import typer
@@ -92,6 +93,10 @@ COMPANY_OUTCOMES_RETENTION = timedelta(days=14)
 COMPANY_LAST_OK_PATH = LOGS_DIR / "company_last_ok.json"
 REFUSALS_PATH = LOGS_DIR / "refusals.jsonl"
 REFUSALS_RETENTION = timedelta(days=5)
+# A company not read OK for FAILING_AFTER is tried only by the scan in the first half of every
+# DEAD_RETRY_HOURS-th UTC hour (cron at minute 0 or 7).
+FAILING_AFTER = timedelta(hours=24)
+DEAD_RETRY_HOURS = 3
 HEALTH_WARN_PATH = LOGS_DIR / "health_warnings.json"
 HEALTH_WARN_COOLDOWN = timedelta(hours=24)  # per alert id
 
@@ -290,6 +295,8 @@ def scan(
     inert without an API key, hard caps per scan and per day; see llm_tiebreak.py)."""
     global _LANE
     scan_t0 = time.monotonic()
+    # Only a scheduled scan may read less than everything.
+    scheduled = not (seed or force or no_notify or no_jitter or db_path or max_priority is not None)
     cfg = load_config()
     separate = _separate_ats(cfg)
     if ats is not None and ats not in separate:
@@ -357,6 +364,14 @@ def scan(
                 f"[yellow]Rate-limit halt: skipping {escape(', '.join(by_kind['429']))}. "
                 f"They resume automatically {HALT_TEXT} after the halt, or run `jobhunt halted resume NAME`.[/]"
             )
+    if scheduled:
+        skipped = _skipped_as_failing(_read_json(COMPANY_LAST_OK_PATH), datetime.now(timezone.utc))
+        dead = [c.name for c in resolved if c.name in skipped]
+        if dead:
+            pre.update(dict.fromkeys(dead, "skip_dead"))
+            resolved = [c for c in resolved if c.name not in skipped]
+            console.print(f"[yellow]Not read for over 24 h, tried every {DEAD_RETRY_HOURS} h, skipping: "
+                          f"{escape(', '.join(dead))}[/]")
     if not seed:
         for ats in _read_json(CHALLENGE_CAUTION_PATH):
             members = [c for c in resolved if c.ats == ats]
@@ -422,7 +437,8 @@ def scan(
     conn = v2db.connect(db_path)
     try:
         new_jobs = pipeline.ingest(
-            cfg, conn, errors, resolved, report=report, deadline_seconds=deadline if ats is not None else deadline or None
+            cfg, conn, errors, resolved, report=report, deadline_seconds=deadline if ats is not None else deadline or None,
+            fetch=partial(pipeline.fetch_company, state_dir=LOGS_DIR if scheduled else None),
         )
         _challenge_followup(report, halted, cfg.politeness.challenge_window)
         _rate_limit_followup(report, resolved, halted)
@@ -587,6 +603,25 @@ def _company_outcomes(report, pre: dict[str, str], now: datetime) -> None:
     ok = [n for n, (s, _) in c.items() if s == "ok"]
     if ok:
         _write_json(COMPANY_LAST_OK_PATH, {**_read_json(COMPANY_LAST_OK_PATH), **dict.fromkeys(ok, now.isoformat())})
+
+
+def _failing(last_ok: dict, now: datetime) -> set[str]:
+    """Companies whose last successful read is more than FAILING_AFTER old."""
+    return {n for n, ts in last_ok.items() if (t := health._ts({"ts": ts})) and now - t > FAILING_AFTER}
+
+
+def _skipped_as_failing(last_ok: dict, now: datetime) -> set[str]:
+    """The failing companies this scan leaves out. None in a retry slot, and none when nothing at all
+    was read lately: that is a stopped worker, not dead sites."""
+    failing = _failing(last_ok, now)
+    retry = now.hour % DEAD_RETRY_HOURS == 0 and now.minute < 30
+    return set() if retry or len(failing) == len(last_ok) else failing
+
+
+def _failing_text(folder: Path, names: list[str], halted: dict, now: datetime) -> str:
+    paused = {n for n, i in halted.items() if isinstance(i, dict) and "manual" in i}
+    failing = sorted(_failing(_read_json(folder / COMPANY_LAST_OK_PATH.name), now) & set(names) - paused)
+    return f"{len(failing)}: {', '.join(failing)}"[:500] if failing else "none"
 
 
 def _refusals(now: datetime) -> None:
@@ -1650,7 +1685,7 @@ def _coverage(hist: list[dict], halted: dict, now: datetime) -> tuple[int, int] 
     return (cov[0], max(0, cov[1] - health.manual_pauses(halted, now)[0])) if cov else None
 
 
-def _lane_fields(lane: str, now: datetime, reasons: list[str]) -> list[tuple[str, str]]:
+def _lane_fields(lane: str, names: list[str], now: datetime, reasons: list[str]) -> list[tuple[str, str]]:
     """Heartbeat fields for one separate-ATS lane, read from LOGS_DIR/lane; a stale or missing
     scan, or low coverage, adds a degraded reason."""
     d = LOGS_DIR / lane
@@ -1673,6 +1708,7 @@ def _lane_fields(lane: str, now: datetime, reasons: list[str]) -> list[tuple[str
         (f"{lane} coverage", f"{cov[0]} of {cov[1]}" if cov else "n/a"),
         (f"{lane} paused (manual)", f"{n_manual}, {manual_age if manual_age == 'open-ended' else 'oldest ' + manual_age}" if n_manual else "none"),
         (f"{lane} halted", f"{len(halted)}: {', '.join(halted)}"[:1024] if halted else "none"),
+        (f"{lane} failing over 24 h", _failing_text(d, names, halted_all, now)),
     ]
 
 
@@ -1811,7 +1847,7 @@ def heartbeat(
         reasons.append(f"coverage {cov[0]} of {cov[1]} companies")
     lane_fields: list[tuple[str, str]] = []
     for lane in lanes:
-        lane_fields += _lane_fields(lane, now, reasons)
+        lane_fields += _lane_fields(lane, [c.name for c in cfg.companies if c.ats == lane], now, reasons)
     if (llm_err := health.llm_failing(hist)) is not None:
         reasons.append(f"LLM review failing ({llm_err})")
     if reasons and healthy:
@@ -1832,6 +1868,8 @@ def heartbeat(
         ("Rate limits (last scan)", rate_text),
         ("Halted (rate limited)", f"{len(halted)}: {', '.join(halted)}"[:1024] if halted else "none"),
         ("Paused (manual)", f"{n_manual}, {manual_age if manual_age == 'open-ended' else 'oldest ' + manual_age}" if n_manual else "none"),
+        ("Failing over 24 h", _failing_text(
+            LOGS_DIR, [c.name for c in cfg.companies if c.ats and c.ats not in lanes], halted_all, now)),
         *lane_fields,
         ("LLM review (24 h)", health.llm_24h(hist, now)),
         ("Last new posting", _last_new_postings(db_path, cfg, now)),

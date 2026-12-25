@@ -149,10 +149,11 @@ def alerts(history: list[dict], now: datetime) -> list[tuple[str, str, str]]:
         prior = [((e.get("ats") or {}).get(ats) or {}).get("requests", 0) for e in week
                  if ((e.get("ats") or {}).get(ats) or {}).get("scanned", 0) > 0]
         if len(prior) >= VOLUME_MIN_SCANS:
-            med = statistics.median(prior)
-            if med >= VOLUME_MIN_MEDIAN and row.get("requests", 0) > VOLUME_FACTOR * med:
+            # Workday's daily full reads cluster in a few scans, far above its median: compare with the peak.
+            label, base = ("peak", max(prior)) if ats == "workday" else ("median", statistics.median(prior))
+            if base >= VOLUME_MIN_MEDIAN and row.get("requests", 0) > VOLUME_FACTOR * base:
                 out.append((f"volume:{ats}", f"{ats} request volume up",
-                            f"{ats}: {row['requests']} requests this scan, 7-day median {med:g}"))
+                            f"{ats}: {row['requests']} requests this scan, 7-day {label} {base:g}"))
     return out
 
 

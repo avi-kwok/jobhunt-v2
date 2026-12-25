@@ -777,7 +777,7 @@ def test_health_volume_alert(monkeypatch):
     assert sent == []  # 150 is not above 1.5 x 100
     _write_hist(prior + [_hist_line(now, 0, ats={"workday": _ats_row(3, 3, 151)})])
     _health()
-    assert len(sent) == 1 and "151 requests" in sent[0][1][0][1] and "median 100" in sent[0][1][0][1]
+    assert len(sent) == 1 and "151 requests" in sent[0][1][0][1] and "peak 100" in sent[0][1][0][1]
     sent.clear()
     cli.HEALTH_WARN_PATH.unlink()
     _write_hist(prior[:47] + [_hist_line(now, 0, ats={"workday": _ats_row(3, 3, 900)})])
@@ -786,7 +786,7 @@ def test_health_volume_alert(monkeypatch):
     _write_hist([_hist_line(now, 30 * (i + 1), ats={"workday": _ats_row(3, 3, 99)}) for i in range(48)]
                 + [_hist_line(now, 0, ats={"workday": _ats_row(3, 3, 900)})])
     _health()
-    assert sent == []  # median below 100
+    assert sent == []  # peak below 100
 
 
 def test_health_alert_cooldown_and_failed_post_retry(monkeypatch):

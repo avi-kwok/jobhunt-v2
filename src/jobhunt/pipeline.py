@@ -12,6 +12,7 @@ import random
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Callable
 
 from . import crypto, db, scheduler, webhooks
@@ -37,11 +38,12 @@ _EDIT_TIME_SOURCES = frozenset({"greenhouse", "digitalrecruiters"})
 # ---- fetch helpers (moved from cli) ---------------------------------------
 
 
-def fetch_company(company, errors: list[str]) -> list[Job]:
+def fetch_company(company, errors: list[str], state_dir: Path | None = None) -> list[Job]:
     if not company.ats:
         return []
     try:
         adapter = get_adapter(company.ats)
+        adapter.state_dir = state_dir
         try:
             return adapter.fetch(company)
         finally:

@@ -12,6 +12,7 @@ from email.utils import parsedate_to_datetime
 from abc import ABC, abstractmethod
 from html import unescape
 from html.parser import HTMLParser
+from pathlib import Path
 from typing import Callable, Type, TypedDict
 from urllib.parse import urlsplit
 
@@ -338,6 +339,8 @@ class Adapter(ABC):
 
     # subclasses set this to their registry key (e.g. "greenhouse")
     ats: str = ""
+
+    state_dir: Path | None = None  # set for scheduled scans; where an adapter may keep state between them
 
     def __init__(self, client: httpx.Client | None = None):
         self._client = client
