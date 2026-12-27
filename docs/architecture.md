@@ -101,6 +101,11 @@ A scan in which a host refused a request (429, 403 or a bot challenge) also appe
 `logs/refusals.jsonl` (5 days kept): every request sent to that host in the scan, in order, with its
 time, gap, duration, status and rate-limit headers. No cookies or bodies; secrets in URLs are masked.
 
+Scheduled scans keep each Eightfold host's cookies in `logs/eightfold_cookies_<host>.txt`, readable by
+the owner only, so the first request of a scan is not refused with a 429. Manual and seed scans neither
+read nor write these files. When a company's fetch fails, its file is removed. With a missing or bad
+file the company runs without cookies. Cookie values are never logged.
+
 ## Coverage: subsidiary aliases and the Simplify fallback
 
 - `covered_by: <Parent>` on a `config.yaml` company marks a subsidiary whose postings already

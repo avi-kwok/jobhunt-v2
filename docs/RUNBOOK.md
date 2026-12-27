@@ -161,6 +161,9 @@ with a private manage link appears in that channel. Open it and press **Activate
 - **Logs** (on the worker, in `~/jobhunt-v2/logs/`): `worker.log` (scans), `heartbeat.log`,
   `backup.log`. They are gitignored and redacted, but treat them as private. Web logs: Vercel
   dashboard. Manage tokens appear in `GET /manage?t=` request logs, so treat those as sensitive.
+  `eightfold_cookies_<host>.txt` holds the cookies of one Eightfold site, kept between scheduled scans.
+  To reset them: `rm ~/jobhunt-v2/logs/eightfold_cookies_*.txt` (safe at any time; the next scheduled scan
+  makes new ones, and its first requests may get a 429 that the retry handles).
 - **Workday lane**: Workday boards (`politeness.separate_ats` in `config.yaml`) are skipped by the 30-minute scan and
   fetched by their own hourly cron line, `jobhunt scan --ats workday`, so its slow paced pass never delays other
   alerts. Its state lives in `logs/workday/` (`last_run.json`, `scan_history.jsonl`, `halted_companies.json`,

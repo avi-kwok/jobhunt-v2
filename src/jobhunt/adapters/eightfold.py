@@ -20,9 +20,14 @@ and dedupe by position id. The list payload carries no description.
 
 from __future__ import annotations
 
+import os
 import random
+import tempfile
 import time
+from contextlib import suppress
 from datetime import datetime, timezone
+from http.cookiejar import MozillaCookieJar
+from pathlib import Path
 
 import httpx
 
@@ -50,6 +55,18 @@ def _ts(value) -> datetime | None:
         return datetime.fromtimestamp(int(value), tz=timezone.utc) if value else None
     except (ValueError, TypeError, OSError, OverflowError):
         return None
+
+
+def _save_cookies(jar: MozillaCookieJar, path: Path) -> None:
+    with suppress(OSError, ValueError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f"{path.stem}.", suffix=".txt")
+        os.close(fd)
+        try:
+            jar.save(tmp)
+            os.replace(tmp, path)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
 
 
 @register
@@ -111,7 +128,24 @@ class EightfoldAdapter(Adapter):
         domain = company.slug or company.site
         if not host or not domain:
             raise ValueError(f"{company.name}: eightfold adapter needs host and slug (domain)")
+        if self.state_dir is None:
+            return self._search(company, host, domain)
 
+        path = self.state_dir / f"eightfold_cookies_{host}.txt"
+        jar = MozillaCookieJar()
+        with suppress(OSError, ValueError):  # never log it: the error text quotes cookie lines
+            jar.load(path)
+        self.client.cookies = jar
+        try:
+            jobs = self._search(company, host, domain)
+        except Exception:
+            with suppress(OSError):
+                path.unlink(missing_ok=True)
+            raise
+        _save_cookies(jar, path)
+        return jobs
+
+    def _search(self, company: CompanyConfig, host: str, domain: str) -> list[Job]:
         seen: dict[str, Job] = {}
         for i, query in enumerate(QUERIES):
             positions, count = self._first_page(host, domain, query, company.eightfold_mode, pause=i > 0)
