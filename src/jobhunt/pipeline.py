@@ -369,27 +369,57 @@ def deliver(
             alert_embed(c.job, c.tags.countries, c.tags.level, c.tags.categories)
             for c in chunk
         ]
-        try:
-            notifier.send_embeds(embeds)
-        except Exception as exc:  # noqa: BLE001 - classify below, never crash the cycle
-            rest = [c.job.uid for c in reserved[i:]]
+        done, refused, exc = _send_chunk(notifier, chunk, embeds)
+        for c in refused:
+            db.mark_rejected(conn, sub.id, c.job.uid)
+            log(f"subscriber {sub.id}: Discord answered 400 to {c.job.uid}, not retried")
+        if done:
+            db.mark_sent(conn, sub.id, [c.job.uid for c in done])
+            db.subscriber_ok(conn, sub.id)
+            res.sent += len(done)
+        if exc is not None:
+            handled = {c.job.uid for c in done + refused}
+            rest = [c.job.uid for c in reserved[i:] if c.job.uid not in handled]
             db.mark_failed(conn, sub.id, rest)
             res.failed += len(rest)
             msg = redact(str(exc))
             res.notes.append(msg)
-            if isinstance(exc, DiscordHTTPError) and exc.status_code in (401, 404):
-                db.disable_subscriber(
-                    conn, sub.id, f"discord webhook returned {exc.status_code} (deleted/invalid)"
-                )
+            status = exc.status_code if isinstance(exc, DiscordHTTPError) else None
+            if status in (401, 404):
+                db.disable_subscriber(conn, sub.id, f"discord webhook returned {status} (deleted/invalid)")
                 res.disabled = True
-                log(f"subscriber {sub.id}: webhook {exc.status_code} -> disabled")
+                log(f"subscriber {sub.id}: webhook {status} -> disabled")
             else:
-                res.disabled = db.subscriber_failed(conn, sub.id)
+                if status is not None and status < 500 and status != 429:
+                    res.disabled = db.subscriber_failed(conn, sub.id)
                 log(f"subscriber {sub.id}: delivery failed: {msg}")
                 if res.disabled:
                     log(f"subscriber {sub.id}: too many failed cycles -> disabled")
             return res
-        db.mark_sent(conn, sub.id, [c.job.uid for c in chunk])
-        db.subscriber_ok(conn, sub.id)
-        res.sent += len(chunk)
     return res
+
+
+def _send_chunk(
+    notifier: DiscordNotifier, chunk: list[Candidate], embeds: list[dict]
+) -> tuple[list[Candidate], list[Candidate], Exception | None]:
+    """(sent, refused for good, the error that stopped the chunk)."""
+    try:
+        notifier.send_embeds(embeds)
+        return chunk, [], None
+    except Exception as exc:  # noqa: BLE001
+        if getattr(exc, "status_code", None) != 400:
+            return [], [], exc
+        whole = exc
+    if len(chunk) == 1:
+        return [], chunk, None
+    done: list[Candidate] = []
+    refused: list[Candidate] = []
+    for c, embed in zip(chunk, embeds):
+        try:
+            notifier.send_embeds([embed])
+            done.append(c)
+        except Exception as exc:  # noqa: BLE001
+            if getattr(exc, "status_code", None) != 400:
+                return done, refused, exc
+            refused.append(c)
+    return (done, refused, None) if done else ([], [], whole)

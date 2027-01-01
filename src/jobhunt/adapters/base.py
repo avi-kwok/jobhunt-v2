@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import io
+import ipaddress
 import os
 import random
 import re
+import socket
 import threading
 import time
 from datetime import datetime, timezone
@@ -44,6 +47,54 @@ def make_client(timeout: float = DEFAULT_TIMEOUT) -> httpx.Client:
 
 
 RETRY_AFTER_CAP = 60.0  # never sleep longer than this on a server's Retry-After
+MAX_RESPONSE_BYTES = 150 * 1024 * 1024
+MAX_REQUEST_SECONDS = 120.0
+
+
+class RequestRefused(httpx.RequestError):
+    pass
+
+
+def _check_public(url: httpx.URL) -> None:
+    try:
+        found = socket.getaddrinfo(url.host, None)
+    except OSError:
+        return
+    for *_, address in found:
+        ip = ipaddress.ip_address(address[0].split("%")[0])
+        if not (getattr(ip, "ipv4_mapped", None) or ip).is_global:
+            raise RequestRefused(f"redirect to a non-public address refused ({url.host})")
+
+
+def _send(client: httpx.Client, method: str, url: str, **kwargs) -> httpx.Response:
+    follow = kwargs.pop("follow_redirects", client.follow_redirects)
+    request = client.build_request(method, url, **kwargs)
+    deadline = time.monotonic() + MAX_REQUEST_SECONDS
+    history: list[httpx.Response] = []
+    while True:
+        resp = client.send(request, stream=True, follow_redirects=False)
+        try:
+            if follow and resp.next_request is not None:
+                if len(history) >= client.max_redirects:
+                    raise httpx.TooManyRedirects("too many redirects", request=request)
+                request = resp.next_request
+                _check_public(request.url)
+                if time.monotonic() > deadline:
+                    raise httpx.ReadTimeout("request took too long", request=request)
+                history.append(resp)
+                continue
+            body = io.BytesIO()  # getvalue() hands the buffer over without copying it
+            for chunk in resp.iter_bytes():
+                body.write(chunk)
+                if body.tell() > MAX_RESPONSE_BYTES:
+                    raise RequestRefused("response too large", request=request)
+                if time.monotonic() > deadline:
+                    raise httpx.ReadTimeout("request took too long", request=request)
+            resp._content = body.getvalue()
+            resp.history = history
+            return resp
+        finally:
+            resp.close()
 
 
 class BotChallenge(httpx.HTTPStatusError):
@@ -254,7 +305,7 @@ def request_with_retry(
         extensions["trace"] = trace
         start = time.monotonic()
         try:
-            resp = client.request(method, url, extensions=extensions, **kwargs)
+            resp = _send(client, method, url, extensions=extensions, **kwargs)
         except httpx.TransportError as exc:
             STATS.record_attempt(host, start, attempt, "connection.connect_tcp.started" in events, path, exc)
             STATS.record_transport_error(host)

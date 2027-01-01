@@ -692,6 +692,12 @@ def remove_subscriber(conn: Conn, sub_id: int) -> bool:
     return cur.rowcount == 1
 
 
+def mark_rejected(conn: Conn, sub_id: int, uid: str) -> None:
+    conn.execute("UPDATE deliveries SET status='sent', updated_at=? WHERE subscriber_id=? AND uid=?",
+                 (utcnow_iso(), sub_id, uid))
+    conn.commit()
+
+
 def subscriber_ok(conn: Conn, sub_id: int) -> None:
     conn.execute(
         "UPDATE subscribers SET last_ok_at=?, fail_count=0 WHERE id=?", (utcnow_iso(), sub_id)

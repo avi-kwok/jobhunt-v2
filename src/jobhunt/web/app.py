@@ -35,6 +35,7 @@ LEVELS = ("internship", "coop")
 SUBSCRIBE_PER_IP_PER_HOUR = 10
 MESSAGES_PER_WEBHOOK_PER_DAY = 3
 FEEDBACK_PER_IP_PER_HOUR = 5
+FEEDBACK_PER_HOUR = 30
 FEEDBACK_MAX = 2000
 INGEST_PER_HOUR = 60  # rate_limit_hit is a fixed one-hour window
 INGEST_MIN_SECRET = 32
@@ -245,6 +246,8 @@ def feedback_post(
         if not db.rate_limit_hit(conn, crypto.keyed_hash("fb:" + _client_ip(request)),
                                  FEEDBACK_PER_IP_PER_HOUR):
             return _message(request, "Too much feedback from here this hour. Try again later.", 429)
+        if not db.rate_limit_hit(conn, crypto.keyed_hash("fb"), FEEDBACK_PER_HOUR):
+            return _message(request, "Too much feedback this hour. Try again later.", 429)
         db.add_feedback(conn, form["good"], form["improve"], form["features"])
     finally:
         conn.close()
@@ -260,7 +263,7 @@ def _notify_admin_feedback(form: dict) -> None:
     except webhooks.WebhookError:
         return
     labels = (("good", "What's good"), ("improve", "Needs improvement"), ("features", "Feature requests"))
-    fields = [{"name": label, "value": form[k][:1024]} for k, label in labels if form[k]]  # Discord field cap
+    fields = [{"name": label, "value": notifier._md_escape(form[k])[:1024]} for k, label in labels if form[k]]
     _discord_post(admin, {"title": "New feedback", "fields": fields,
                           "footer": {"text": "jobhunt feedback list"}})
 

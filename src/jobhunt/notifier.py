@@ -102,7 +102,7 @@ def alert_embed(
     company = _clip(_md_escape(job.company), COMPANY_MAX)
     room = max(TITLE_MAX - len(company) - len(TITLE_SEP), MIN_POSITION)
     embed = {
-        "title": f"{company}{TITLE_SEP}{_clip(job.title, room)}",
+        "title": f"{company}{TITLE_SEP}{_clip(_md_escape(job.title), room)}",
         "color": country_color(countries),
         "fields": [
             {

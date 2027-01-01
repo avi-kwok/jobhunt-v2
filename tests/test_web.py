@@ -418,6 +418,25 @@ def test_feedback_rate_limited(client, conn):
     assert len(db.list_feedback(conn)) == web.FEEDBACK_PER_IP_PER_HOUR
 
 
+def test_feedback_has_one_hourly_limit_for_everyone(client, conn, monkeypatch):
+    monkeypatch.setattr(web, "FEEDBACK_PER_HOUR", 3)
+
+    def send(ip):
+        return client.post("/feedback", data={"good": "hi"}, headers={"x-forwarded-for": ip}).status_code
+
+    assert [send(f"198.51.100.{i}") for i in range(4)] == [200, 200, 200, 429]
+    assert len(db.list_feedback(conn)) == 3
+
+
+def test_feedback_markdown_is_escaped_for_the_admin(client, conn, discord, monkeypatch):
+    monkeypatch.setenv("ADMIN_WEBHOOK_URL", hook_url(9))
+    client.post("/feedback", data={"good": "[x](https://e.example)", "features": "*" * web.FEEDBACK_MAX})
+    [req] = posts(discord)
+    good, features = json.loads(req.content)["embeds"][0]["fields"]
+    assert good["value"] == r"\[x\]\(https://e.example\)" and len(features["value"]) == 1024
+    assert db.list_feedback(conn)[0][2] == "[x](https://e.example)"
+
+
 def test_pages_load_vercel_analytics(client):
     r = client.get("/")
     assert '<script defer src="/_vercel/insights/script.js"></script>' in r.text
