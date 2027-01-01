@@ -53,7 +53,8 @@ companies:
   site: Capital_One
 - name: Chicago Trading Company
   ats: greenhouse
-  slug: chicago
+  slug: chicagotradingcampus
+  greenhouse_extra_slugs: [chicagotrading]
   priority: 1
 - name: Cloudflare
   priority: 1
@@ -79,6 +80,7 @@ companies:
   ats: greenhouse
   slug: doordashusa
   priority: 1
+  greenhouse_extra_slugs: [doordashcanada]
 - name: Figma
   priority: 1
   ats: greenhouse
@@ -108,6 +110,7 @@ companies:
   ats: greenhouse
   slug: marshallwace
   priority: 1
+  greenhouse_extra_slugs: [mwinternshipprogram]
 - name: Mastercard
   ats: workday
   tenant: mastercard
@@ -197,6 +200,7 @@ companies:
   wd: wd5
   site: Visa
   priority: 1
+  workday_extra_sites: [Visa_Early_Careers]
 - name: VivCourt Trading
   ats: greenhouse
   slug: vivcourt
@@ -340,6 +344,7 @@ companies:
   wd: wd5
   site: Workday
   priority: 2
+  workday_extra_sites: [Workday_Early_Career]
 - name: Zscaler
   priority: 2
   ats: greenhouse
@@ -520,8 +525,8 @@ companies:
   slug: lyft
 - name: Miro
   priority: 4
-  ats: ashby
-  slug: miro
+  ats: greenhouse
+  slug: realtimeboardglobal
 - name: Motive Technologies
   priority: 4
   ats: greenhouse
@@ -570,10 +575,12 @@ companies:
   priority: 4
   ats: greenhouse
   slug: smartsheet
+  greenhouse_extra_slugs: [smartsheetur]
 - name: Tenstorrent
   priority: 4
   ats: greenhouse
   slug: tenstorrent
+  greenhouse_extra_slugs: [tenstorrentuniversity]
 - name: Toast
   priority: 4
   ats: greenhouse
@@ -1066,6 +1073,7 @@ companies:
   tenant: snapchat
   wd: wd1
   site: snap
+  workday_extra_sites: [sourced]
 - name: Snyk
   priority: 2
   ats: ashby
@@ -1471,6 +1479,7 @@ companies:
   priority: 3
   ats: avature
   host: jobs.ea.com
+  avature_filter: 4537=8693  # Worker Type = Intern - Temporary Employee
 - name: Lululemon
   priority: 4
   ats: avature
@@ -1480,10 +1489,12 @@ companies:
   ats: avature
   site: careers/OpenRoles
   host: careers.twosigma.com
+  avature_filter: 5086=16718737  # Experience Level = Internship
 - name: Bloomberg
   priority: 1
   ats: avature
   host: bloomberg.avature.net
+  avature_filter: 1686=55479  # Experience Level = Internships
 - name: Huawei Canada
   priority: 4
   ats: recruitee
@@ -1522,6 +1533,7 @@ companies:
   priority: 2
   ats: greenhouse
   slug: duolingo
+  greenhouse_extra_slugs: [duolingounirecruitment]
 - name: Airtable
   priority: 2
   ats: greenhouse
@@ -1726,6 +1738,7 @@ companies:
   ats: avature
   site: en_US/externaljobs/SearchJobs
   host: jobs.siemens.com
+  avature_filter: 42390=102154&42386=812209,42390=102154&42386=812214  # Student level, in the US or Canada
 - name: Honeywell
   priority: 4
   ats: oraclehcm
@@ -1803,6 +1816,7 @@ companies:
   ats: avature
   site: en_US/careers/SearchJobs
   host: apply.deloitte.com
+  avature_filter: 9339=478  # Hire Type = Intern
 - name: Accenture
   priority: 4
   ats: workday
@@ -2038,6 +2052,7 @@ companies:
   tenant: soti
   wd: wd3
   site: Careers
+  workday_extra_sites: [SOTI-Next-Gen]
 - name: Bree
   priority: 4
   ats: ashby
@@ -2146,6 +2161,7 @@ companies:
   tenant: rockwellautomation
   wd: wd1
   site: External_Rockwell_Automation
+  workday_extra_sites: [External-Rockwell-Automation-Early-Careers]
 - name: StandardAero
   priority: 4
   ats: oraclehcm
@@ -2238,6 +2254,7 @@ companies:
   wd: wd3
   site: JonasSoftwareCanada
   workday_extra_sites: [JonasSoftwareUSA]
+  workday_search_terms: [intern]  # the intern filter misses some interns
 - name: EUNA Solutions
   added: 2026-11-22
   priority: 4
@@ -2473,3 +2490,59 @@ companies:
   priority: 4
   ats: successfactors
   host: careers.capgemini.com
+- name: Samsung Semiconductor
+  added: 2026-12-31
+  priority: 4
+  ats: greenhouse
+  slug: samsungsemiconductor  # US software roles; the Samsung Workday board does not list them
+- name: Mechanize
+  added: 2026-12-31
+  priority: 4
+  ats: ashby
+  slug: mechanize
+- name: DraftKings
+  added: 2026-12-31
+  priority: 4
+  ats: workday
+  tenant: draftkings
+  wd: wd1
+  site: DraftKings
+- name: Apex Fintech Solutions
+  added: 2026-12-31
+  priority: 4
+  ats: workday
+  tenant: peak6group
+  wd: wd1
+  site: apexfintechsolutions
+- name: GE Appliances
+  added: 2026-12-31
+  priority: 4
+  ats: workday
+  tenant: haier
+  wd: wd3
+  site: GE_Appliances
+- name: Amway
+  added: 2026-12-31
+  priority: 4
+  ats: successfactors_sitemap
+  host: jobs.amway.com
+- name: Relativity Space
+  added: 2026-12-31
+  priority: 4
+  ats: greenhouse
+  slug: relativity
+- name: MKS
+  added: 2026-12-31
+  priority: 4
+  ats: workday
+  tenant: mksinst
+  wd: wd1
+  site: MKSCareersAmericas
+  workday_extra_sites: [MKSCareersUniversity]
+- name: Chamberlain Group
+  added: 2026-12-31
+  priority: 4
+  ats: workday
+  tenant: chamberlain
+  wd: wd1
+  site: Chamberlain_Group

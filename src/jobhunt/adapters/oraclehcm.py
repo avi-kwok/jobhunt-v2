@@ -5,16 +5,15 @@ Config mapping (existing CompanyConfig fields only):
           (also the scheduler's per-host politeness key)
   site -> the Candidate Experience siteNumber, e.g. "CX_1001" (Dell uses "careers")
 
-The finder searches keywords server-side (relevancy-sorted; matches title AND
-description, so it is fuzzy). We never page a whole board: for each term in
-SEARCH_TERMS we page newest-relevance-first, stopping at MAX_PAGES or at the first
-page with no internship-looking title, then union by requisition Id.
+The finder searches keywords server-side (matches title AND description, so it is
+fuzzy), sorted by posting date, newest first. We never page a whole board: for each
+term in SEARCH_TERMS we page until a page holds only postings older than
+MAX_POSTED_DAYS (or MAX_PAGES), then union by requisition Id.
 """
 
 from __future__ import annotations
 
-import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from ..models import CompanyConfig, Job
 from .base import Adapter, html_to_text, register, request_with_retry
@@ -23,15 +22,9 @@ API = "https://{host}/hcmRestApi/resources/latest/recruitingCEJobRequisitions"
 JOB_URL = "https://{host}/hcmUI/CandidateExperience/en/sites/{site}/job/{id}"
 
 SEARCH_TERMS = ("intern", "co-op", "student")
-PAGE_LIMIT = 25
-MAX_PAGES = 4  # per term (=100 results)
-
-# A page with no title matching this means relevancy has run out of intern postings.
-_INTERNISH_RE = re.compile(
-    r"intern|co-?op|student|summer|trainee|placement|graduate|campus|apprentice"
-    r"|early career|new grad|analyst program",
-    re.IGNORECASE,
-)
+PAGE_LIMIT = 200
+MAX_PAGES = 10  # per term (=2000 results)
+MAX_POSTED_DAYS = 14  # the freshness window, so nothing alertable is left unread
 
 
 def _parse_date(value) -> datetime | None:
@@ -57,10 +50,11 @@ class OracleHcmAdapter(Adapter):
     def _search(self, company: CompanyConfig, term: str) -> list[Job]:
         url = API.format(host=company.host)
         out: list[Job] = []
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=MAX_POSTED_DAYS)).date()
         for page in range(MAX_PAGES):
             finder = (
                 f'findReqs;siteNumber={company.site},keyword="{term}",'
-                f"limit={PAGE_LIMIT},offset={page * PAGE_LIMIT}"
+                f"limit={PAGE_LIMIT},offset={page * PAGE_LIMIT},sortBy=POSTING_DATES_DESC"
             )
             resp = request_with_retry(
                 self.client, "GET", url,
@@ -74,10 +68,9 @@ class OracleHcmAdapter(Adapter):
             reqs = items[0]["requisitionList"] if items else []
             if not reqs:
                 break
-            out.extend(self._to_job(r, company) for r in reqs)
-            if len(reqs) < PAGE_LIMIT or not any(
-                _INTERNISH_RE.search(r.get("Title") or "") for r in reqs
-            ):
+            found = [self._to_job(r, company) for r in reqs]
+            out.extend(found)
+            if len(reqs) < PAGE_LIMIT or all(j.posted_at and j.posted_at.date() < cutoff for j in found):
                 break
         return out
 

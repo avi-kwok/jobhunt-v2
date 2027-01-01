@@ -4,7 +4,7 @@ import httpx
 import pytest
 import respx
 
-from jobhunt.adapters import radancy
+from jobhunt.adapters import base, radancy
 from jobhunt.adapters.radancy import RadancyAdapter
 from jobhunt.models import CompanyConfig
 
@@ -52,16 +52,6 @@ def test_detail_cap(monkeypatch):
     jobs = run()
     assert d.call_count == 1 and other.call_count == 0
     assert len(jobs) == 2 and jobs[1].title == "Software Engineer Co Op"
-
-
-@respx.mock
-def test_challenge_stops_detail_fetches():
-    respx.get(BASE + "/sitemap.xml").mock(return_value=httpx.Response(200, text=SITEMAP))
-    d = respx.get(J1003).mock(return_value=httpx.Response(202, text=""))
-    other = respx.get(J1002).mock(return_value=httpx.Response(200, text=JOB_HTML))
-    jobs = run()
-    assert d.call_count == 1 and other.call_count == 0
-    assert [j.title for j in jobs] == ["Summer 2027 Software Engineer Intern", "Software Engineer Co Op"]
 
 
 @respx.mock
@@ -122,8 +112,55 @@ def test_gone_posting_skips_only_itself(status):
     httpx.Response(404, headers={"cf-mitigated": "challenge"}),
 ])
 @respx.mock
-def test_refusal_stops_detail_fetches(response):
+def test_refusal_stops_detail_fetches_and_stores_no_bare_city(response):
     respx.get(BASE + "/sitemap.xml").mock(return_value=httpx.Response(200, text=SITEMAP))
     respx.get(J1003).mock(return_value=response)
     other = respx.get(J1002).mock(return_value=httpx.Response(200, text=JOB_HTML))
-    assert len(run()) == 2 and other.call_count == 0
+    with pytest.raises(httpx.HTTPStatusError) as err:
+        run()
+    assert err.value.partial == [] and other.call_count == 0
+
+
+@pytest.mark.parametrize("response", [httpx.Response(202), httpx.ConnectError("down")])
+@respx.mock
+def test_one_failed_detail_leaves_only_that_posting_for_later(response, monkeypatch):
+    monkeypatch.setattr(base.time, "sleep", lambda *a: None)
+    respx.get(BASE + "/sitemap.xml").mock(return_value=httpx.Response(200, text=SITEMAP))
+    route = respx.get(J1003)
+    route.mock(side_effect=response) if isinstance(response, Exception) else route.mock(return_value=response)
+    respx.get(J1002).mock(return_value=httpx.Response(200, text=JOB_HTML))
+    assert [j.external_id for j in run()] == ["1002"]
+
+
+def _many(n):
+    locs = "".join(f"<url><loc>{BASE}/job/x/software-intern/1/{i}</loc></url>" for i in range(n))
+    return f'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{locs}</urlset>'
+
+
+def _details(statuses):
+    respx.get(BASE + "/sitemap.xml").mock(return_value=httpx.Response(200, text=_many(len(statuses))))
+    return respx.get(url__startswith=BASE + "/job/").mock(
+        side_effect=[httpx.Response(s, text=JOB_HTML if s == 200 else "") for s in statuses])
+
+
+@respx.mock
+def test_three_failures_in_a_row_stop_and_keep_what_was_read():
+    route = _details([200, 202, 202, 202, 200])
+    with pytest.raises(httpx.HTTPStatusError) as err:
+        run()
+    assert route.call_count == 4 and [j.external_id for j in err.value.partial] == ["4"]
+
+
+@respx.mock
+def test_scattered_failures_do_not_stop():
+    _details([202, 202, 200, 202, 202, 200])
+    assert [j.external_id for j in run()] == ["3", "0"]
+
+
+@respx.mock
+def test_refusal_keeps_the_postings_past_the_detail_cap(monkeypatch):
+    monkeypatch.setattr(radancy, "MAX_DETAILS", 2)
+    _details([403, 200, 200])
+    with pytest.raises(httpx.HTTPStatusError) as err:
+        run()
+    assert [j.external_id for j in err.value.partial] == ["0"]

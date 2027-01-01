@@ -10,9 +10,10 @@ Strategy (2 + up to MAX_DETAILS requests per scan):
    (intern|co-op|student|new grad). Everything else is skipped, so a 600-job board
    yields a few dozen candidates.
 2. For the newest MAX_DETAILS candidates, GET the posting page (>=1 s apart) and read
-   the JSON-LD for the exact title, location, description and datePosted. A 404 or 410
-   drops that posting; any other failure or challenge stops detail fetches and the rest get
-   slug-derived title/location — we never retry around a block.
+   the JSON-LD for the exact title, location, description and datePosted. A posting whose
+   request fails is left out, to be read by a later scan. A 403, 429 or challenge, or
+   MAX_FAILURES failures in a row, stops detail fetches and fails the company (with the jobs
+   read in ``partial``) — we never retry around a block.
 
 Config mapping: ``host`` = careers hostname (e.g. ``jobs.intuit.com``); it is also the
 per-host politeness key. ``slug`` unused.
@@ -29,9 +30,10 @@ from xml.etree import ElementTree
 import httpx
 
 from ..models import CompanyConfig, Job
-from .base import Adapter, html_to_text, register, request_with_retry
+from .base import Adapter, BotChallenge, html_to_text, register, request_with_retry
 
 MAX_DETAILS = 25
+MAX_FAILURES = 3
 DETAIL_DELAY = 1.0  # seconds between posting-page requests (politeness: ~1 req/s)
 
 _HEADERS = {"Accept": "text/html,application/xml"}
@@ -91,24 +93,33 @@ class RadancyAdapter(Adapter):
         cands = self._candidates(resp.text, base)
 
         jobs: list[Job] = []
-        fetch_details = True
+        failures = 0
+        error: httpx.HTTPError | None = None
         for n, (job_id, url, city, slug) in enumerate(cands):
             ld = None
-            if fetch_details and n < MAX_DETAILS:
+            if n < MAX_DETAILS:
+                if error:
+                    continue
                 if n:
                     time.sleep(DETAIL_DELAY)
                 try:
                     r = request_with_retry(self.client, "GET", url, headers=_HEADERS)
-                except httpx.HTTPError:
-                    fetch_details = False
-                else:
                     if r.status_code in (404, 410):
                         continue
-                    if r.status_code == 200:
-                        ld = _ld_posting(r.text)
-                    else:
-                        fetch_details = False
+                    if r.status_code != 200:
+                        raise httpx.HTTPStatusError(f"{r.status_code} for {url}", request=r.request, response=r)
+                except httpx.HTTPError as exc:
+                    failures += 1
+                    status = getattr(getattr(exc, "response", None), "status_code", None)
+                    if isinstance(exc, BotChallenge) or status in (403, 429) or failures == MAX_FAILURES:
+                        error = exc
+                    continue
+                failures = 0
+                ld = _ld_posting(r.text)
             jobs.append(self._to_job(company, job_id, url, city, slug, ld))
+        if error:
+            error.partial = jobs
+            raise error
         return jobs
 
     @staticmethod

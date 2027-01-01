@@ -6,15 +6,17 @@ Config (``CompanyConfig``):
     ``synopsys.avature.net``, ``careers.twosigma.com``).
   * ``site`` (optional) — path of the job-list page, default ``careers/SearchJobs``.
     Some portals name it differently (Two Sigma: ``careers/OpenRoles``).
-  * ``avature_filter`` (optional) — comma-separated ``<facet>=<value>`` pairs (Synopsys:
-    ``2784=7189,2784=7192``, Hire Type = Intern, Subsidiary Intern). Each filtered list is paged by
-    offset to the reported total, in place of the term searches, with no title stop rule, and the
+  * ``avature_filter`` (optional) — comma-separated server-side lists, each ``<facet>=<value>``
+    or several joined by ``&`` (Synopsys: ``2784=7189,2784=7192``, Hire Type = Intern, Subsidiary
+    Intern). Each list is paged by offset to the reported total, beside the term searches (a filter
+    misses mis-tagged interns), with no title stop rule, and the
     lists are merged by posting id. A filter with no cards is normal; all filters together with no
     cards, cards that parse into no job, a reported total above the ``FILTER_MAX_PAGES`` cap, or
     reaching the cap all raise (a changed facet id returns "No jobs found", an ignored filter lists
     the whole board).
 
-Each term is fetched as ``https://{host}/{site}?search=<term>&jobOffset=N``. Page size is
+Each term is fetched as ``https://{host}/{site}?search=<term>&jobOffset=N`` (Siemens pages by
+``folderOffset``, so both are sent). Page size is
 chosen by the portal (6-20), so the offset advances by the number of cards received.
 Results are relevance ordered (title hits first) and the search is fuzzy/substring
 (``intern`` also hits "International" and description text), so paging stops at the first
@@ -41,17 +43,20 @@ MAX_PAGES = 6
 FILTER_MAX_PAGES = 12
 DELAY = 1.0
 
-_ARTICLE_RE = re.compile(r"<article\b.*?</article>", re.S)
-_LINK_RE = re.compile(r'<a\b[^>]*href="([^"]*/JobDetail/([^"?#]+))[^"]*"[^>]*>(.*?)</a>', re.S)
-_SPAN_RE = re.compile(r"<span\b([^>]*)>(.*?)</span>", re.S)
-_CONTENT_RE = re.compile(r'<div class="article__content">(.*?)</div>', re.S)
+_LINK_RE = re.compile(r'<a\b[^<>]{0,2000}?\bhref="([^"<>]{0,2000})"[^<>]{0,2000}>([^<]*(?:<(?!/?a\b)[^<]*)*)</a>')
+_DETAIL_RE = re.compile(r"[^?#]*/JobDetail/[^?#]+")
+_SPAN_RE = re.compile(r"<span\b([^<>]{0,2000})>([^<]*(?:<(?!/?span\b)[^<]*)*)</span>")
 _TOTAL_RE = re.compile(r"\bof\s+(\d+)\s+results")
 _ZERO_RE = re.compile(r'aria-label="0\s+results"')
 _POSTED_RE = re.compile(r"Posted\s+(\d{1,2}-[A-Za-z]{3}-\d{4})")
 
 
 def _text(fragment: str) -> str:
-    return re.sub(r"\s+", " ", unescape(re.sub(r"<[^>]+>", " ", fragment))).strip()
+    return re.sub(r"\s+", " ", unescape(re.sub(r"<[^<>]+>", " ", fragment))).strip()
+
+
+def _cards(html: str) -> list[str]:
+    return [part.partition("</article>")[0] for part in html.split("<article")[1:] if "</article>" in part]
 
 
 @register
@@ -79,13 +84,17 @@ class AvatureAdapter(Adapter):
         url = f"https://{company.host}/{(company.site or DEFAULT_SITE).strip('/')}"
         self._last = 0.0
         seen: dict[str, Job] = {}
+        error: ValueError | None = None
         if company.avature_filter:
-            return self._fetch_filtered(url, company)
+            try:
+                seen = self._fetch_filtered(url, company)
+            except ValueError as exc:
+                error = exc
         for term in TERMS:
             offset = 0
             for _ in range(MAX_PAGES):
-                html = self._get(url, {"search": term, "jobOffset": offset})
-                cards = _ARTICLE_RE.findall(html)
+                html = self._get(url, {"search": term, "jobOffset": offset, "folderOffset": offset})
+                cards = _cards(html)
                 jobs = [j for j in (self._job(c, company, company.host) for c in cards) if j]
                 if not jobs and "listFilterMode" not in html:
                     raise ValueError(f"{company.host}: unexpected Avature page (no job cards or search form)")
@@ -94,22 +103,28 @@ class AvatureAdapter(Adapter):
                 if not jobs or not any(INTERN_RE.search(j.title) for j in jobs):
                     break
                 offset += len(jobs)
+        if error:
+            error.partial = list(seen.values())
+            raise error
         return list(seen.values())
 
-    def _fetch_filtered(self, url: str, company: CompanyConfig) -> list[Job]:
+    def _fetch_filtered(self, url: str, company: CompanyConfig) -> dict[str, Job]:
         seen: dict[str, Job] = {}
         got = 0
         for pair in company.avature_filter.split(","):
-            facet, _, value = pair.strip().partition("=")
+            params = dict(kv.split("=") for kv in pair.strip().split("&"))
             offset = total = 0
             for page in range(FILTER_MAX_PAGES):
-                html = self._get(url, {facet: value, "listFilterMode": 1, "jobOffset": offset})
+                html = self._get(url, {**params, "listFilterMode": 1, "jobOffset": offset, "folderOffset": offset})
                 # an empty filter answers 200 with one link-less "No jobs found" article, a "0 results"
                 # legend and no "of N results"; a real link-less card sits on a page that reports N > 0
-                cards = [] if _ZERO_RE.search(html) else _ARTICLE_RE.findall(html)
+                cards = [] if _ZERO_RE.search(html) else [
+                    c for c in _cards(html) if "article--result" in c.partition(">")[0]]  # not sidebar boxes
                 if not cards:
                     break
                 got += len(cards)
+                if not any("/JobDetail/" in c for c in cards):  # past the end: one link-less placeholder
+                    break
                 for j in (self._job(c, company, company.host) for c in cards):
                     if j:
                         seen.setdefault(j.external_id, j)
@@ -127,15 +142,15 @@ class AvatureAdapter(Adapter):
             raise ValueError(f"{company.host}: avature filter {company.avature_filter} returned no cards")
         if not seen:
             raise ValueError(f"{company.host}: unexpected Avature page (cards without job links)")
-        return list(seen.values())
+        return seen
 
     def _job(self, card: str, company: CompanyConfig, host: str) -> Job | None:
-        m = _LINK_RE.search(card)
-        if not m:
+        link = next(((d[0], m[2]) for m in _LINK_RE.finditer(card) if (d := _DETAIL_RE.match(m[1]))), None)
+        if not link:
             return None
-        href, tail, anchor = m.group(1), m.group(2), m.group(3)
+        href, anchor = link
         title = _text(anchor)
-        ext = tail.rstrip("/").split("/")[-1]
+        ext = href.partition("/JobDetail/")[2].rstrip("/").split("/")[-1]
         if not title or not ext:
             return None
         head = re.split(r'<div class="article__(?:content|footer)', card, maxsplit=1)[0]
@@ -148,9 +163,10 @@ class AvatureAdapter(Adapter):
             c = re.search(r"list-item-(\w+)", attrs)
             if c:
                 by_class[c.group(1)] = txt
-            elif "<span" not in inner:
+            else:
                 plain.append(txt)
-        location = by_class.get("location") or (plain.pop(0) if plain else None)
+        parts = ", ".join(by_class[k] for k in ("jobCity", "jobState", "jobCountry") if k in by_class)
+        location = by_class.get("location") or parts or (plain.pop(0) if plain else None)
         department = by_class.get("department") or (plain.pop(0) if plain else None)
         etype = by_class.get("workerType") or by_class.get("hireType") or (plain.pop(0) if plain else None)
         posted = None
@@ -160,7 +176,7 @@ class AvatureAdapter(Adapter):
                 posted = datetime.strptime(pm.group(1), "%d-%b-%Y").replace(tzinfo=timezone.utc)
             except ValueError:
                 pass
-        cm = _CONTENT_RE.search(card)
+        content, closed, _ = card.partition('<div class="article__content">')[2].partition("</div>")
         return Job(
             source=self.ats,
             company=company.name,
@@ -170,6 +186,6 @@ class AvatureAdapter(Adapter):
             department=department,
             employment_type=etype,
             url=unescape(href),
-            description=html_to_text(cm.group(1)) if cm else None,
+            description=html_to_text(content[:20_000]) if closed else None,
             posted_at=posted,
         )

@@ -23,9 +23,7 @@ board; we narrow server-side first, two ways:
    company keeps the default query plan (no ``workday_search_terms``, ``workday_facets``
    not false), ``total`` is at most ``SMALL_BOARD_MAX`` and every posting on that page
    carries ``postedOn``, we list the whole board (discovery page plus the following
-   pages) instead of running 11 phrase searches. Postings older than
-   ``WHOLE_BOARD_MAX_POSTED_DAYS`` get a date-only ``posted_at`` so they are stored as
-   stale and never alert. A scheduled scan reads each such site in full once every
+   pages) instead of running 11 phrase searches. A scheduled scan reads each such site in full once every
    ``FULL_READ_EVERY``; in between it stops after the first page past page one on which every
    posting is at least ``EARLY_STOP_MIN_DAYS`` old.
 
@@ -47,7 +45,12 @@ no sequential re-run and no myworkdaysite.com fallback. The postings fetched bef
 kept on the exception (``partial``) so the scan can still use them.
 
 Companies with ``workday_extra_sites`` repeat all of the above for each extra site on
-the same tenant/wd (job URLs built from that site) and union the results by uid.
+the same tenant/wd (job URLs built from that site) and union the results by uid. A failing
+site raises after the others were read, with their jobs in ``partial``. ``workday_search_terms``
+on a board with an intern facet are searched as well (interns the facet does not tag).
+
+On every path, postings older than ``MAX_POSTED_DAYS`` get a date-only ``posted_at`` so
+they are stored as stale and never alert.
 
 Either way results are deduped by uid, a persistent 429 triggers a cooldown and
 a sequential retry, and ``MAX_PAGES`` caps every individual search.
@@ -139,9 +142,9 @@ REQUEST_GAP = (0.5, 1.0)
 # A board without an intern facet is listed whole when it has at most this many postings.
 # Measured on live boards: the 11 phrase searches each return nearly the whole board on large boards without an intern facet (109 requests for a 495-job board), so one whole listing (total/20 requests) is cheaper; MAX_PAGES x PAGE_LIMIT can list 1000.
 SMALL_BOARD_MAX = 1000
-# Whole-board postings older than this are marked stale (see posted_days / _to_job).
+# Postings older than this are marked stale (see posted_days / _to_job).
 # It must exceed the longest expected scan outage, or postings published during an outage would be stored as stale on first sight.
-WHOLE_BOARD_MAX_POSTED_DAYS = 14
+MAX_POSTED_DAYS = 14
 # Boards list newest first apart from pinned jobs on page one and about a day of disorder.
 EARLY_STOP_MIN_DAYS = 4
 FULL_READ_EVERY = timedelta(hours=24)
@@ -306,29 +309,25 @@ class WorkdayAdapter(Adapter):
     def _fetch_sites(self, company: CompanyConfig, sites: list[str], workers: int) -> list[Job]:
         """Fetch the primary site plus each extra site of the tenant; union deduped by uid.
 
-        A failing extra site is logged and skipped so it never costs the primary site's
-        jobs; the error is raised only when every site failed. A 429 always propagates so
-        fetch() can retry all sites sequentially. A bot challenge propagates at once, carrying
-        the jobs of the sites fetched so far in ``partial``.
+        A failing site never costs the other sites' jobs: the first error is raised after all
+        were tried, with those jobs in ``partial``. A 429 propagates at once so fetch() can
+        retry all sites sequentially, and so does a bot challenge.
         """
         seen: set[str] = set()
         jobs: list[Job] = []
-        errors: list[Exception] = []
-        primary_error: Exception | None = None
+        error: Exception | None = None
         self._read_in_full: list[str] = []
-        for i, site in enumerate(sites):
+        for site in sites:
             try:
                 site_jobs = self._fetch_site(company, site, workers)
             except BotChallenge as exc:
                 exc.partial = [*jobs, *exc.partial]
                 raise  # never try the other sites of a tenant that is challenging us
             except (httpx.HTTPError, ValueError) as exc:
-                if i == 0:
-                    primary_error = exc
                 resp = getattr(exc, "response", None)
                 if resp is not None and resp.status_code == 429:
                     raise  # rate limit: fetch() cools off and retries every site sequentially
-                errors.append(exc)
+                error = error or exc
                 if len(sites) > 1:
                     print(
                         f"[workday] {company.name}: site {site} failed ({type(exc).__name__})",
@@ -339,10 +338,10 @@ class WorkdayAdapter(Adapter):
                 if job.uid not in seen:
                     seen.add(job.uid)
                     jobs.append(job)
-        if primary_error is not None:
-            # The primary site is the main student board: never hide its failure behind
-            # extra sites that still work, so the scan reports the company as errored.
-            raise primary_error
+        if error:
+            self._record_full_reads()
+            error.partial = jobs
+            raise error
         return jobs
 
     def _fetch_site(self, company: CompanyConfig, site: str, workers: int) -> list[Job]:
@@ -393,7 +392,8 @@ class WorkdayAdapter(Adapter):
             payload = self._discover(url, base)
             applied = find_intern_facets(payload.get("facets") or [])
             if applied:
-                return [("", {**base, param: ids}) for param, ids in applied.items()], None
+                also = [(term, dict(base)) for term in company.workday_search_terms or ()]
+                return [("", {**base, param: ids}) for param, ids in applied.items()] + also, None
             if not company.workday_search_terms and _whole_board(payload):
                 return [("", base)], payload
         terms = company.workday_search_terms or SEARCH_TERMS
@@ -498,8 +498,8 @@ class WorkdayAdapter(Adapter):
         externalPath we have not seen also ends the search: with exactly 20 results
         Workday ignores ``offset`` and returns the same page forever.
 
-        ``first`` is a whole-board discovery payload: its page is offset 0 (no request), its
-        ``total`` ends the search, and postings get the stale guard (see ``_to_job``).
+        ``first`` is a whole-board discovery payload: its page is offset 0 (no request) and its
+        ``total`` ends the search.
         ``stop_old`` ends it after the first page past page one with no posting newer than
         ``EARLY_STOP_MIN_DAYS`` (an unknown age counts as new).
         """
@@ -532,7 +532,7 @@ class WorkdayAdapter(Adapter):
             seen.update(p["externalPath"] for p in new if p.get("externalPath"))
 
             for p in new:
-                jobs.append(self._to_job(p, job_base, company, whole_board=first is not None))
+                jobs.append(self._to_job(p, job_base, company))
 
             if stop_old and offset and all(
                 (posted_days(p.get("postedOn")) or 0) >= EARLY_STOP_MIN_DAYS for p in postings
@@ -547,17 +547,17 @@ class WorkdayAdapter(Adapter):
         return jobs
 
     @staticmethod
-    def _to_job(p: dict, job_base: str, company: CompanyConfig, whole_board: bool = False) -> Job:
+    def _to_job(p: dict, job_base: str, company: CompanyConfig) -> Job:
         external_path = p.get("externalPath", "")
         full_url = job_base + external_path if external_path else job_base
         bullets = p.get("bulletFields") or []
         external_id = _external_id(external_path, bullets)
         description = " | ".join(str(b) for b in bullets) or None
         posted_at = None  # the list endpoint only gives a relative string…
-        days = posted_days(p.get("postedOn")) if whole_board else None
-        if days is not None and days > WHOLE_BOARD_MAX_POSTED_DAYS:
-            # A board's first whole listing surfaces old postings the term searches never
-            # fetched: a date-only posted_at lets the freshness gate store them as stale.
+        days = posted_days(p.get("postedOn"))
+        if days is not None and days > MAX_POSTED_DAYS:
+            # A newly read board or site surfaces old postings: a date-only posted_at lets the
+            # freshness gate store them as stale.
             today = datetime.now(timezone.utc).date()
             posted_at = datetime.combine(today - timedelta(days=days), dtime.min, timezone.utc)
         return Job(

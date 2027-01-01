@@ -75,7 +75,8 @@ class IBMAdapter(Adapter):
             company=company.name,
             external_id=jid,
             title=s.get("title", ""),
-            location=s.get("field_keyword_19") or s.get("field_keyword_05"),
+            # city ("Multiple Cities" for several), then country
+            location=", ".join(filter(None, (s.get("field_keyword_19"), s.get("field_keyword_05")))) or None,
             department=s.get("field_keyword_08"),
             employment_type=s.get("field_keyword_18"),
             url=s.get("url") or f"https://careers.ibm.com/careers/JobDetail?jobId={jid}",

@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
@@ -48,22 +49,70 @@ def test_parse_fields_and_union_dedupe():
     assert 'siteNumber=CX_1001' in respx.calls[0].request.url.params["finder"]
 
 
-@respx.mock
-def test_pagination_cap(monkeypatch):
+def _dated(n, days, start=0):
+    date = None if days is None else (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+    return {"items": [{"requisitionList": [
+        {"Id": str(start + i), "Title": "Vice President", "PostedDate": date} for i in range(n)]}]}
+
+
+def _paged(monkeypatch, *pages):
     monkeypatch.setattr(oraclehcm, "SEARCH_TERMS", ("intern",))
-    route = respx.get(URL).mock(side_effect=lambda r: httpx.Response(
-        200, json=_reqs(25, start=int(r.url.params["finder"].split("offset=")[1]) )))
-    jobs = OracleHcmAdapter(client=httpx.Client()).fetch(CO)
-    assert route.call_count == oraclehcm.MAX_PAGES
-    assert len(jobs) == 25 * oraclehcm.MAX_PAGES
+    monkeypatch.setattr(oraclehcm, "PAGE_LIMIT", 2)
+
+    def side(request):
+        offset = int(request.url.params["finder"].split("offset=")[1].split(",")[0])
+        days = pages[min(offset // 2, len(pages) - 1)]
+        return httpx.Response(200, json=_dated(2, days, start=offset))
+
+    return respx.get(URL).mock(side_effect=side)
 
 
 @respx.mock
-def test_stops_when_page_has_no_internish_title(monkeypatch):
+def test_reads_newest_first(monkeypatch):
+    route = _paged(monkeypatch, 30)
+    OracleHcmAdapter(client=httpx.Client()).fetch(CO)
+    assert route.calls[0].request.url.params["finder"] == (
+        'findReqs;siteNumber=CX_1001,keyword="intern",limit=2,offset=0,sortBy=POSTING_DATES_DESC')
+
+
+@respx.mock
+def test_stops_after_a_page_of_old_postings(monkeypatch):
+    route = _paged(monkeypatch, 0, 14, 15, 0)
+    assert len(OracleHcmAdapter(client=httpx.Client()).fetch(CO)) == 6
+    assert route.call_count == 3
+
+
+@respx.mock
+def test_undated_postings_do_not_stop_the_search(monkeypatch):
+    route = _paged(monkeypatch, None, 40)
+    OracleHcmAdapter(client=httpx.Client()).fetch(CO)
+    assert route.call_count == 2
+
+
+@respx.mock
+def test_one_recent_posting_on_a_page_keeps_reading(monkeypatch):
     monkeypatch.setattr(oraclehcm, "SEARCH_TERMS", ("intern",))
-    route = respx.get(URL).mock(return_value=httpx.Response(200, json=_reqs(25, title="Vice President")))
+    monkeypatch.setattr(oraclehcm, "PAGE_LIMIT", 2)
+    mixed = _dated(2, 40)
+    mixed["items"][0]["requisitionList"][0]["PostedDate"] = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    route = respx.get(URL).mock(side_effect=[httpx.Response(200, json=mixed), httpx.Response(200, json=_dated(2, 40, 2))])
+    OracleHcmAdapter(client=httpx.Client()).fetch(CO)
+    assert route.call_count == 2
+
+
+@respx.mock
+def test_short_page_ends_the_search(monkeypatch):
+    monkeypatch.setattr(oraclehcm, "SEARCH_TERMS", ("intern",))
+    route = respx.get(URL).mock(return_value=httpx.Response(200, json=_dated(3, 0)))
     OracleHcmAdapter(client=httpx.Client()).fetch(CO)
     assert route.call_count == 1
+
+
+@respx.mock
+def test_page_cap(monkeypatch):
+    route = _paged(monkeypatch, 0)
+    jobs = OracleHcmAdapter(client=httpx.Client()).fetch(CO)
+    assert route.call_count == oraclehcm.MAX_PAGES and len(jobs) == 2 * oraclehcm.MAX_PAGES
 
 
 @respx.mock

@@ -29,7 +29,7 @@ def test_parse_and_union_dedupe():
     assert route.call_count == 2  # "intern" + "co-op", same fixture each
     assert [j.external_id for j in jobs] == ["140053"]  # non-intern dropped, deduped
     j = jobs[0]
-    assert j.location == "Singapore, SG" and j.department == "Software Engineering"
+    assert j.location == "Singapore, SG, Singapore" and j.department == "Software Engineering"
     assert j.employment_type == "Internship" and j.description == "A career in IBM..."
     assert j.url.endswith("jobId=140053") and j.posted_at.year == 2026
     assert j.uid == "ibm:IBM:140053"
@@ -58,3 +58,17 @@ def test_http_error_propagates():
     respx.post(ibm.SEARCH_URL).mock(return_value=httpx.Response(404))
     with pytest.raises(httpx.HTTPStatusError):
         run()
+
+
+@pytest.mark.parametrize("city, country, location", [
+    ("Multiple Cities", "Canada", "Multiple Cities, Canada"),
+    (None, "Canada", "Canada"),
+    ("Toronto, CA", None, "Toronto, CA"),
+    (None, None, None),
+])
+@respx.mock
+def test_location_carries_the_country(city, country, location):
+    one = hit(1)
+    one["_source"] |= {"field_keyword_19": city, "field_keyword_05": country}
+    respx.post(ibm.SEARCH_URL).mock(return_value=httpx.Response(200, json={"hits": {"hits": [one]}}))
+    assert run()[0].location == location

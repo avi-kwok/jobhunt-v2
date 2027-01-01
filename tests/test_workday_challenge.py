@@ -19,7 +19,7 @@ from typer.testing import CliRunner
 
 from jobhunt import cli, health, pipeline, scheduler
 from jobhunt.adapters import base, workday
-from jobhunt.adapters.workday import WHOLE_BOARD_MAX_POSTED_DAYS, WorkdayAdapter, posted_days
+from jobhunt.adapters.workday import MAX_POSTED_DAYS, WorkdayAdapter, posted_days
 from jobhunt.config import load_config
 from jobhunt.models import CompanyConfig, Job
 
@@ -159,8 +159,8 @@ def test_whole_board_pages_with_the_applied_facets_and_stops_at_total():
 @respx.mock
 def test_whole_board_stale_guard():
     posts = [posting(1, "Posted 30+ Days Ago"), posting(2, "Posted 3 Days Ago"),
-             posting(3, f"Posted {WHOLE_BOARD_MAX_POSTED_DAYS + 1} Days Ago"),
-             posting(4, "Posted Today"), posting(5, f"Posted {WHOLE_BOARD_MAX_POSTED_DAYS - 4} Days Ago")]
+             posting(3, f"Posted {MAX_POSTED_DAYS + 1} Days Ago"),
+             posting(4, "Posted Today"), posting(5, f"Posted {MAX_POSTED_DAYS - 4} Days Ago")]
     respx.post(_WD_URL).mock(return_value=httpx.Response(
         200, json={"total": 5, "facets": [], "jobPostings": posts}))
     jobs = {j.external_id: j for j in WorkdayAdapter(client=httpx.Client()).fetch(acme())}

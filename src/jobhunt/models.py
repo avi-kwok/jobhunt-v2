@@ -38,6 +38,7 @@ class CompanyConfig(BaseModel):
     priority: int = 4  # populated at load from company_priorities
     ats: str | None = None  # populated by discover
     slug: str | None = None  # greenhouse/lever/ashby board token
+    greenhouse_extra_slugs: list[str] | None = None  # further boards of the same company (campus, Canada)
     tenant: str | None = None  # workday
     wd: str | None = None  # workday host, e.g. "wd5"
     site: str | None = None  # workday site (or another ATS's site/board id)
@@ -102,8 +103,8 @@ class Criteria(BaseModel):
     location_match_required: bool = True
     # Only notify on postings whose own timestamp is within this many minutes.
     # None/0 disables the timestamp filter (rely on the dedupe alone).
-    # Sources without a reliable timestamp (Workday; Greenhouse gives edit-time)
-    # are always included — the dedupe guarantees "new since last scan".
+    # Undated postings are always included — the dedupe guarantees "new since last
+    # scan". Greenhouse dates are edit times.
     freshness_minutes: float | None = None
     # LLM tie-breaker for ambiguous-only role titles (see llm_tiebreak.py).
     llm_tiebreak: LLMTiebreakConfig = LLMTiebreakConfig()

@@ -1,17 +1,20 @@
 """Adapter parsing against mocked ATS responses (no network)."""
 
+import json
+from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 
 import httpx
 import pytest
 import respx
 
-from jobhunt.adapters.base import html_to_text
+from jobhunt.adapters.base import BotChallenge, html_to_text
 from jobhunt.adapters.greenhouse import GreenhouseAdapter
 from jobhunt.adapters.lever import LeverAdapter
 from jobhunt.adapters.ashby import AshbyAdapter
 from jobhunt.adapters.workday import SEARCH_TERMS, WorkdayAdapter, _external_id
 from jobhunt.adapters.amazon import BASE_QUERIES, AmazonAdapter
+from jobhunt.config import load_config
 from jobhunt.models import CompanyConfig, Job
 
 
@@ -710,8 +713,9 @@ def test_workday_failing_extra_site_keeps_primary_jobs():
     respx.post(_WD_URL).mock(return_value=httpx.Response(200, json={"jobPostings": [
         _wd_posting("R1", "/job/A_R1")]}))
     respx.post(_WD_CAMPUS_URL).mock(return_value=httpx.Response(404))
-    jobs = WorkdayAdapter(client=httpx.Client()).fetch(_wd_company())
-    assert [j.external_id for j in jobs] == ["R1"]
+    with pytest.raises(httpx.HTTPStatusError, match="campus") as err:
+        WorkdayAdapter(client=httpx.Client()).fetch(_wd_company())
+    assert [j.external_id for j in err.value.partial] == ["R1"]
 
 
 @respx.mock
@@ -721,8 +725,109 @@ def test_workday_failing_primary_fails_company():
     respx.post(_WD_URL).mock(return_value=httpx.Response(404))
     respx.post(_WD_CAMPUS_URL).mock(return_value=httpx.Response(200, json={"jobPostings": [
         _wd_posting("R3", "/job/A_R3")]}))
-    with pytest.raises(httpx.HTTPStatusError):
+    with pytest.raises(httpx.HTTPStatusError) as err:
         WorkdayAdapter(client=httpx.Client()).fetch(_wd_company())
+    assert [j.external_id for j in err.value.partial] == ["R3"]
+
+
+@respx.mock
+def test_workday_full_read_is_recorded_when_another_site_fails(tmp_path):
+    board = {"total": 1, "jobPostings": [_wd_posting("R1", "/job/A_R1")]}
+    respx.post(_WD_URL).mock(return_value=httpx.Response(200, json=board))
+    respx.post(_WD_CAMPUS_URL).mock(return_value=httpx.Response(404))
+    adapter = WorkdayAdapter(client=httpx.Client())
+    adapter.state_dir = tmp_path
+    with pytest.raises(httpx.HTTPStatusError):
+        adapter.fetch(_wd_company().model_copy(update={"workday_facets": None, "workday_search_terms": None}))
+    assert "acme/careers" in (tmp_path / "workday_full_reads.json").read_text()
+
+
+@pytest.mark.parametrize("facets", [[], [{"facetParameter": "type", "values": [{"id": "i", "descriptor": "Intern"}]}]])
+@respx.mock
+def test_workday_old_postings_are_dated_on_facet_and_phrase_paths(facets):
+    old = {**_wd_posting("R1", "/job/A_R1"), "postedOn": "Posted 15 Days Ago"}
+    recent = {**_wd_posting("R2", "/job/A_R2"), "postedOn": "Posted 14 Days Ago"}
+    respx.post(_WD_URL).mock(return_value=httpx.Response(200, json={"facets": facets, "jobPostings": [old, recent]}))
+    company = _wd_company().model_copy(update={"workday_facets": None, "workday_extra_sites": None})
+    a, b = WorkdayAdapter(client=httpx.Client()).fetch(company)
+    assert a.posted_at == datetime.combine(datetime.now(timezone.utc).date() - timedelta(days=15), time.min, timezone.utc)
+    assert b.posted_at is None
+
+
+@respx.mock
+def test_workday_search_terms_run_beside_the_intern_facet():
+    facets = [{"facetParameter": "type", "values": [{"id": "i", "descriptor": "Intern"}]}]
+
+    def responder(request):
+        body = json.loads(request.content)
+        req = "R2" if body["searchText"] == "intern" else "R1"
+        return httpx.Response(200, json={"facets": facets, "jobPostings": [_wd_posting(req, f"/job/A_{req}")]})
+
+    route = respx.post(_WD_URL).mock(side_effect=responder)
+    company = _wd_company().model_copy(update={"workday_facets": None, "workday_extra_sites": None,
+                                               "workday_applied_facets": {"c": ["ca"]}})
+    jobs = WorkdayAdapter(client=httpx.Client()).fetch(company)
+    assert [j.external_id for j in jobs] == ["R1", "R2"]
+    assert json.loads(route.calls[-1].request.content) == {
+        "appliedFacets": {"c": ["ca"]}, "limit": 20, "offset": 0, "searchText": "intern"}
+
+
+def _gh(*extra):
+    return CompanyConfig(name="Acme", ats="greenhouse", slug="acme", greenhouse_extra_slugs=list(extra))
+
+
+def _gh_board(slug, *ids):
+    return respx.get(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true").mock(
+        return_value=httpx.Response(200, json={"jobs": [{"id": i, "title": "Software Intern"} for i in ids]}))
+
+
+@respx.mock
+def test_greenhouse_extra_boards_union_by_id():
+    _gh_board("acme", 1, 2)
+    _gh_board("campus", 2, 3)
+    assert [j.external_id for j in GreenhouseAdapter(client=httpx.Client()).fetch(_gh("campus"))] == ["1", "2", "3"]
+
+
+@pytest.mark.parametrize("broken", ["acme", "campus"])
+@respx.mock
+def test_greenhouse_failing_board_is_an_error_that_keeps_the_others(broken):
+    for i, slug in enumerate(("acme", "campus", "more")):
+        route = _gh_board(slug, i)
+        if slug == broken:
+            route.mock(return_value=httpx.Response(404))
+    with pytest.raises(httpx.HTTPStatusError, match=broken) as err:
+        GreenhouseAdapter(client=httpx.Client()).fetch(_gh("campus", "more"))
+    assert [j.external_id for j in err.value.partial] == [str(i) for i, s in enumerate(("acme", "campus", "more")) if s != broken]
+
+
+@respx.mock
+def test_greenhouse_unreadable_board_keeps_the_others():
+    _gh_board("acme", 1)
+    respx.get("https://boards-api.greenhouse.io/v1/boards/campus/jobs?content=true").mock(
+        return_value=httpx.Response(200, text="<html>"))
+    with pytest.raises(ValueError) as err:
+        GreenhouseAdapter(client=httpx.Client()).fetch(_gh("campus"))
+    assert [j.external_id for j in err.value.partial] == ["1"]
+
+
+@respx.mock
+def test_greenhouse_challenge_stops_and_keeps_read_jobs():
+    _gh_board("acme", 1)
+    respx.get("https://boards-api.greenhouse.io/v1/boards/campus/jobs?content=true").mock(
+        return_value=httpx.Response(429, headers={"cf-mitigated": "challenge"}))
+    more = _gh_board("more", 3)
+    with pytest.raises(BotChallenge) as err:
+        GreenhouseAdapter(client=httpx.Client()).fetch(_gh("campus", "more"))
+    assert [j.external_id for j in err.value.partial] == ["1"] and more.call_count == 0
+
+
+def test_greenhouse_extra_slugs_load_from_resolved_yaml(tmp_path):
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("criteria: {internship_terms: [intern], role_terms: [software]}\n"
+                   "location_tiers: {a: [toronto]}\ncompanies: [{name: Acme}]\n")
+    resolved = tmp_path / "r.yaml"
+    resolved.write_text("companies: [{name: Acme, ats: greenhouse, slug: acme, greenhouse_extra_slugs: [campus]}]\n")
+    assert load_config(cfg, resolved).companies[0].greenhouse_extra_slugs == ["campus"]
 
 
 @respx.mock
@@ -859,3 +964,25 @@ def test_ashby_joins_secondary_locations_and_adds_address_country():
         return_value=httpx.Response(200, json={"jobs": [row]}))
     [job] = AshbyAdapter(client=httpx.Client()).fetch(CompanyConfig(name="M", ats="ashby", slug="m"))
     assert job.location == "Mercor HQ, 181 Fremont Street, United States | Toronto, Canada | New York City"
+
+
+@respx.mock
+def test_workday_reports_the_first_failing_site():
+    respx.post(_WD_URL).mock(return_value=httpx.Response(404))
+    respx.post(_WD_CAMPUS_URL).mock(return_value=httpx.Response(410))
+    with pytest.raises(httpx.HTTPStatusError, match="404"):
+        WorkdayAdapter(client=httpx.Client()).fetch(_wd_company())
+
+
+@respx.mock
+def test_workday_429_on_an_extra_site_retries_every_site(monkeypatch):
+    from jobhunt.adapters import base, workday as workday_mod
+    monkeypatch.setattr(base.time, "sleep", lambda *a: None)
+    monkeypatch.setattr(workday_mod, "_RATE_LIMIT_COOLDOWN", 0)
+    primary = respx.post(_WD_URL).mock(return_value=httpx.Response(200, json={"jobPostings": [
+        _wd_posting("R1", "/job/A_R1")]}))
+    limited = httpx.Response(429, headers={"Retry-After": "0"})
+    respx.post(_WD_CAMPUS_URL).mock(side_effect=[limited] * 3 + [httpx.Response(200, json={"jobPostings": [
+        _wd_posting("R2", "/job/A_R2")]})])
+    jobs = WorkdayAdapter(client=httpx.Client()).fetch(_wd_company())
+    assert [j.external_id for j in jobs] == ["R1", "R2"] and primary.call_count == 2
