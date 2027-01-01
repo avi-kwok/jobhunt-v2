@@ -305,7 +305,7 @@ def test_worker_respects_subscriber_prefs(client, conn, cfg):
 def test_stale_ingested_posting_tagged_stale_not_delivered(client, conn, cfg):
     respx.post(hook_url(1)).mock(return_value=httpx.Response(204))
     make_sub(conn, 1, activated_at=datetime.now(timezone.utc) - timedelta(days=3))
-    old = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+    old = (datetime.now(timezone.utc) - timedelta(days=15)).isoformat()
     uid = _ingest(client, posted_at=old)
     pipeline.classify_untagged(cfg, conn, now=_later())
     t = _tags(conn, uid)

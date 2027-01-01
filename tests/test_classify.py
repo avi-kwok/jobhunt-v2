@@ -20,8 +20,8 @@ def cls(title, location=None, description=None, company="X"):
 
 
 def test_rules_version():
-    assert RULES_VERSION == 6
-    assert cls("Software Engineer Intern").rules_version == 6
+    assert RULES_VERSION == 7
+    assert cls("Software Engineer Intern").rules_version == 7
 
 
 @pytest.mark.parametrize(

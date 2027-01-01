@@ -9,8 +9,8 @@ operations: `docs/RUNBOOK.md`. History: `docs/v2-phase0.md`.
 
 ## Pipeline (`jobhunt scan`)
 
-1. `ingest` - fetch every company board, store postings not seen before. Stale ones are stored
-   and tagged ineligible.
+1. `ingest` - fetch every company board, store postings not seen before. Stale ones (posting date
+   over `criteria.freshness_minutes`, 14 days, old) are stored and tagged ineligible.
 2. `classify_new` - deterministic rules (`classify.py`): level, SWE category, seniority and years
    excludes (incl. graduate-degree titles), CA/US location (city gazetteer resolves "City, CA"
    to California vs Canada), term tags ("Summer 2027"). Then, when `ANTHROPIC_API_KEY` is set,
@@ -27,20 +27,22 @@ operations: `docs/RUNBOOK.md`. History: `docs/v2-phase0.md`.
    detail endpoint first (the list API has none). Generic calls have their own per-scan cap
    (`max_generic_calls_per_scan`, 30) inside `max_calls_per_scan`, so they cannot starve the
    review of titles with a real software term. Only NEW postings are classified (no
-   re-classification on a `RULES_VERSION` bump), so expect about 1-2 extra calls per scan; the
+   re-classification on a `RULES_VERSION` bump, except location rejects first seen in the last
+   48 h, so a location rule fix alerts recent postings and never an old backlog), so expect about 1-2 extra calls per scan; the
    daily USD cap still bounds spend.
    Workday companies may list `workday_extra_sites` (same tenant/wd, e.g. RBC `rbcglobal1`,
    Sun Life/BMO `Campus`, CIBC `search`, Manulife `MFCJH_adminJobs`): each site is fetched with
-   its own query plan and job URLs and results are unioned by uid. A failing extra site is
-   skipped; a failing primary site fails the company (so the scan reports it). A real 429 still
+   its own query plan and job URLs and results are unioned by uid. A failing site is reported as
+   the company's error after the other sites were read, and their jobs are kept. A real 429 still
    triggers the sequential retry (searches already run one at a time, with a jittered
    0.5-1.0 s gap before every request, doubled once a bot challenge was seen in the scan).
    Query plan per board: the intern facet if there is one; otherwise, for a board with at
    most 1000 postings whose discovery page carries `postedOn` on every posting (and no
    `workday_facets: false` / `workday_search_terms`), the whole board is listed from that
-   same discovery request plus follow-up pages, and postings older than 14 days are stored as
-   stale (date-only `posted_at`), because a first whole listing surfaces old postings the term
-   searches never fetched; otherwise the term searches. Every search stops at the first page
+   same discovery request plus follow-up pages; otherwise the term searches. On every path postings
+   older than 14 days are stored as stale (date-only `posted_at`), so a newly read board or site
+   cannot alert old roles. `workday_search_terms` on a board with an intern facet are searched too
+   (Jonas Software does not tag every intern). Every search stops at the first page
    that repeats postings (Workday ignores `offset` when a search has exactly 20 results).
    A scheduled scan reads each whole-board site in full when its last completed full read is missing
    or over 24 h old (`workday_full_reads.json` in the lane's logs folder). In between it stops after
@@ -60,29 +62,48 @@ operations: `docs/RUNBOOK.md`. History: `docs/v2-phase0.md`.
    sends non-JSON, the company fails with a short error that names the domain and never includes
    the body. Uids do not depend on the domain, so switching back and forth never re-alerts.
    **First scan of a new board.** A board is (source, company), plus the career site for Workday.
-   When a board has no posting first seen before this scan (a newly added company or Workday
-   site), its new postings are stored silently (`FIRST_SCAN_REASON`) unless they are provably
+   When a board was never read OK (`meta` key `read:...`, per company endpoint) and has no posting
+   first seen before this scan (a newly added company or Workday site), its new postings are stored silently (`FIRST_SCAN_REASON`) unless they are provably
    under 24 h old: Workday "Posted Today", or a dated source whose `posted_at` is a creation or
    publish time (not Greenhouse `updated_at` or DigitalRecruiters `republished_at`). Without
    this, Workday's undated postings would all alert as new. Boards that were already tracked are
    unaffected, so postings missed while a board was down still alert when it recovers.
+   **Location.** Text naming no place ("Hybrid", "In-Office", "Multiple Cities", "3 Locations")
+   is opaque unless the title ends with a place ("- Austin, TX", "(London)"). A short list of city
+   names that are unambiguous on their own ("Plano", "Burnaby", "SF") counts as CA or US. Amazon locations
+   start with a country code ("IL, Haifa" is Israel), so any code there but US or CA is abroad.
 3. `match_subscribers` - per active subscriber: eligible postings first seen at/after activation
    whose level is in `levels` and country in `countries`. Opaque locations ("Multiple Locations")
    and country-less remote roles pass. Best first: location tier, then company priority.
 4. `deliver` - decrypt the stored URL, re-parse it, build the request URL from (id, token),
-   post 10 embeds per message, at most 30 alerts per subscriber per cycle.
+   post 10 embeds per message, at most 30 alerts per subscriber per cycle. A message answered 400 is
+   re-sent embed by embed and a refused one is marked done and logged.
 5. Retention - postings first seen more than 90 days ago AND not seen on the board for 90 days are deleted (tags and deliveries cascade). Postings still open stay, so they are never re-alerted. Subscribers still `pending` (never activated) after 7 days are deleted in the same step.
 
 Delivery is at-least-once: a `pending` delivery older than 1 hour is retried (a crash between
 reserve and send cannot lose alerts; it can at worst duplicate one). Discord 404 or 401 disables
-the subscriber at once. Any other failure counts one failed cycle; 5 in a row disable. A success
+the subscriber at once. A 429, 5xx or network error is retried next cycle and counts for nothing.
+Any other failure counts one failed cycle; 5 in a row disable. A success
 resets `fail_count` and sets `last_ok_at`.
 
 `jobhunt heartbeat` posts to `ADMIN_WEBHOOK_URL` only: active subscribers, postings in 24h,
 deliveries sent and failed in 24h, plus cron liveness (mtime of `logs/worker.log`, which cron
 appends to on every fire; stale after 90 min), coverage (companies scanned of configured),
 manual pauses, the LLM review's 24 h outcome and the age of the newest posting per large ATS. It
-is not plainly healthy when coverage is under 90% or the LLM review has failed six scans running.
+is not plainly healthy when coverage is under 90%, the LLM review has failed six scans running, the
+main scan has not completed for 90 min, or a company has not been read OK for 24 h.
+
+After each scan one admin ping names companies whose best job count of the last 30 h is under 30%
+of the median daily best of the 7 days before (boards with a median under 10 excluded), once until
+the count recovers. `logs/location_rejects.json` keeps the last 500 distinct location texts of
+matching titles rejected only for location.
+
+`jobhunt recall` (daily, read-only on the database) takes matching SimplifyJobs listings of tracked
+companies posted 6 h to 14 days ago from the cached list, looks each up by job id, then URL, and
+sends the admin the ones not reported before.
+
+Every adapter request made through `request_with_retry` is limited to 150 MB decoded and 120 s per
+attempt, and redirects are followed to public addresses only.
 Each scan appends one line to `logs/scan_history.jsonl` (90 days kept; per-ATS counts, top hosts,
 first failed response per host); `health.py` computes the yellow admin alerts from it
 (LLM failing, ATS dark, request volume, bot challenge), each at most once per 24 h
@@ -92,7 +113,8 @@ Each scan also appends one line to `logs/company_outcomes.jsonl` (14 days kept):
 (`JOBHUNT_ORIGIN`), lane, and per company a state (`ok`, `challenge`, `429`, `err:<class>`, `halt_*`,
 `skip_*`) with its job count. `logs/company_last_ok.json` holds when each company was last read OK.
 A scheduled scan tries a company whose last OK read is over 24 h old only in the first half of every
-third UTC hour (00, 03, ... 21) and records `skip_dead` otherwise. It skips none when no company was
+third UTC hour (00, 03, ... 21) and records `skip_dead` otherwise, unless a read in the last 24 h
+returned jobs (an extra board or filter failing does not slow the rest). It skips none when no company was
 read in 24 h (a stopped worker). The heartbeat lists these companies under "Failing over 24 h".
 The request volume alert compares Workday with its 7-day peak (other platforms: median), because the
 daily full reads fall in the same few scans.
@@ -119,18 +141,25 @@ file the company runs without cookies. Cookie values are never logged.
   `Job.company` is the canonical config name. Only active, visible rows posted in the last
   `SIMPLIFY_MAX_AGE_DAYS = 2` days are emitted, so a first run cannot flood the backlog. `date_posted` is
   when Simplify listed the row, to the second, so it becomes `posted_at` and the normal
-  `freshness_minutes` window applies (a row first seen more than 36 h after Simplify listed it is
-  stored as stale, never alerted). Exactly-midnight UTC values are date-only: `posted_at` stays
+  `freshness_minutes` window applies. Exactly-midnight UTC values are date-only: `posted_at` stays
   None and freshness comes from first-seen. Alerts show the listing time "via SimplifyJobs".
+- **Extra Greenhouse boards.** `greenhouse_extra_slugs` lists further boards of one company
+  (campus, Canada), unioned by posting id. A failing board is the company's error; the other boards' jobs are kept.
+- **Oracle HCM** sorts each term search by posting date, newest first (`sortBy=POSTING_DATES_DESC`,
+  200 a page), and stops after a page holding only postings older than 14 days.
+- **IBM** locations are city then country ("Multiple Cities, Canada"). **Radancy** leaves out a posting
+  whose detail request failed, so a later scan reads it; a refusal or 3 failures in a row is the company's error.
 - **Avature filter.** By default the avature adapter runs term searches (`intern`, `co-op`, ...) and
   stops paging at the first page with no intern-like title, which reads a drifting slice of a large
   board. A company with `avature_filter: <facet>=<value>[,<facet>=<value>...]` in companies.resolved.yaml
-  (Synopsys: `2784=7189,2784=7192`, Hire Type = Intern and Subsidiary Intern) instead pages each
-  server-side list by offset to its reported total, merges them by posting id, and runs no title
-  rule or term searches. A filter with no cards is normal; it raises when all filters together
-  have no cards, when cards parse into no job, when a reported total cannot fit under the page cap
-  (checked on the first page), or when the cap is reached, so an ignored filter or changed facet id
-  stores nothing and shows in the per-company outcome. Postings keep the same ids and uids as the term path.
+  (Synopsys: `2784=7189,2784=7192`, Hire Type = Intern and Subsidiary Intern; `&` joins facets of one
+  list, as Siemens does for level and country) also pages each server-side list by offset to its
+  reported total, with no title rule, and merges them with the term searches by posting id (a filter
+  misses mis-tagged interns). A filter with no cards is normal; the company errors, keeping the term
+  results, when all filters together have no cards, when cards parse into no job, when a reported total
+  cannot fit under the page cap (checked on the first page), or when the cap is reached, so an ignored
+  filter or changed facet id shows in the per-company outcome. Both `jobOffset` and `folderOffset`
+  are sent (Siemens pages by the second). Postings keep the same ids and uids as the term path.
 - **Date-only timestamps elsewhere.** Many adapters only get a posting date (Amazon, IBM, Oracle
   HCM, SuccessFactors, Phenom, Radancy, Workable, Avature, BambooHR, most Eightfold tenants), stored
   as midnight UTC. `matcher.is_fresh` treats an exactly-midnight UTC `posted_at` as the whole day:
@@ -267,6 +296,7 @@ from the PGDG apt repo (`PG_CLIENT_VERSION` overrides; its major must be >= the 
 |---|---|---|
 | `flock -n logs/scan.lock timeout 1800 jobhunt scan` | every 30 min | `logs/worker.log` |
 | `JOBHUNT_LOGS_DIR=logs/workday flock -n logs/workday/scan.lock timeout 3300 jobhunt scan --ats workday` | hourly, minute 7 | `logs/workday/worker.log` |
+| `jobhunt recall` | 15:30 daily | `logs/recall.log` |
 | `jobhunt heartbeat` | 16:00 daily | `logs/heartbeat.log` |
 | `deploy/v2/backup.sh` (`pg_dump -Fc`, keep 7 newest in `~/backups`) | 09:00 daily | `logs/backup.log` |
 
@@ -286,7 +316,7 @@ one real call (skip with `--no-live`). v2 shares no VM, database or webhook with
 
 ## CLI
 
-`scan`, `heartbeat`, `list-matches`, `db init`, `keygen`, `doctor`,
+`scan`, `heartbeat`, `recall`, `list-matches`, `db init`, `keygen`, `doctor`,
 `subscriber add --webhook-env VAR --countries CA,US --levels internship,coop` (admin: validates,
 encrypts, activates now), `subscriber list`, `subscriber remove ID`. `--db` takes a SQLite path or
 a postgres URL; default is `DATABASE_URL` if set, else `jobhunt_v2.db`.

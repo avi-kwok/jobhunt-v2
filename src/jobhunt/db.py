@@ -620,6 +620,10 @@ def get_meta(conn: Conn, key: str) -> str | None:
     return row[0] if row else None
 
 
+def meta_keys(conn: Conn, prefix: str) -> set[str]:
+    return {r[0] for r in conn.execute("SELECT key FROM meta WHERE key LIKE ?", (prefix + "%",)).fetchall()}
+
+
 def pause_subscriber(conn: Conn, sub_id: int) -> bool:
     cur = conn.execute(
         "UPDATE subscribers SET status='paused' WHERE id=? AND status='active'", (sub_id,)
@@ -734,6 +738,19 @@ def rejudge_rows(conn: Conn, since: str) -> list:
         (since,),
     ).fetchall()
     return [r for r in rows if LLM_TAG not in json.loads(r["categories"])]
+
+
+def rejected_rows(conn: Conn, reason: str, before_version: int, since: str) -> list:
+    return conn.execute(
+        "SELECT p.* FROM postings p JOIN posting_tags t ON t.uid = p.uid "
+        "WHERE p.first_seen_at >= ? AND t.reject_reason = ? AND t.rules_version < ?",
+        (since, reason, before_version),
+    ).fetchall()
+
+
+def stored_urls(conn: Conn, companies: list[str]) -> list:
+    marks = ",".join("?" * len(companies))
+    return conn.execute(f"SELECT uid, company, url FROM postings WHERE company IN ({marks})", companies).fetchall()
 
 
 def recent_posting_counts(conn: Conn, since: str) -> dict[str, int]:

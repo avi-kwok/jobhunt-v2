@@ -20,13 +20,14 @@ from rich.table import Table
 
 from . import adapters  # noqa: F401 - registers adapters
 from . import db as v2db
-from . import crypto, health, llm_tiebreak, pipeline, scheduler, security, webhooks
+from . import crypto, health, llm_tiebreak, pipeline, recall as recall_check, scheduler, security, webhooks
 from .adapters import base
+from .adapters.simplify import CACHE_BODY as SIMPLIFY_CACHE
 from .budget import BudgetExceeded, BudgetGuard  # tailor + `budget` command only
-from .classify import Classification, classify
+from .classify import LOCATION_REASON, Classification, classify
 from .config import load_config
 from .models import Job, LLMTiebreakConfig, PolitenessConfig
-from .notifier import DiscordHTTPError, DiscordNotifier
+from .notifier import DiscordHTTPError, DiscordNotifier, _md_escape
 from .watchdog import start_watchdog
 
 app = typer.Typer(
@@ -97,6 +98,11 @@ REFUSALS_RETENTION = timedelta(days=5)
 # DEAD_RETRY_HOURS-th UTC hour (cron at minute 0 or 7).
 FAILING_AFTER = timedelta(hours=24)
 DEAD_RETRY_HOURS = 3
+JOB_DROPS_PATH = LOGS_DIR / "job_drops.json"
+LOCATION_REJECTS_PATH = LOGS_DIR / "location_rejects.json"
+LOCATION_REJECTS_MAX = 500
+RECALL_REPORTED_PATH = LOGS_DIR / "recall_reported.json"
+RECALL_MESSAGE_MAX = 1024
 HEALTH_WARN_PATH = LOGS_DIR / "health_warnings.json"
 HEALTH_WARN_COOLDOWN = timedelta(hours=24)  # per alert id
 
@@ -126,7 +132,7 @@ criteria:
   role_terms: [software engineer, software developer, swe, sde, full stack, backend, frontend]
   exclude_terms: [senior, staff, principal, manager, director, new grad, phd]
   location_match_required: true
-  freshness_minutes: 60
+  freshness_minutes: 20160
 budget:
   daily_usd: 0.50
   monthly_usd: 5.00
@@ -365,7 +371,8 @@ def scan(
                 f"They resume automatically {HALT_TEXT} after the halt, or run `jobhunt halted resume NAME`.[/]"
             )
     if scheduled:
-        skipped = _skipped_as_failing(_read_json(COMPANY_LAST_OK_PATH), datetime.now(timezone.utc))
+        skipped = _skipped_as_failing(_read_json(COMPANY_LAST_OK_PATH), health.read_history(COMPANY_OUTCOMES_PATH),
+                                      datetime.now(timezone.utc))
         dead = [c.name for c in resolved if c.name in skipped]
         if dead:
             pre.update(dict.fromkeys(dead, "skip_dead"))
@@ -446,6 +453,8 @@ def scan(
         v2db.set_meta(conn, "last_scan_at", v2db.utcnow_iso())  # home page "Last checked"
         tiebreak = _make_tiebreak(cfg)
         classified = pipeline.classify_new(cfg, conn, new_jobs, tiebreak)
+        _log_location_rejects(classified)
+        pipeline.retag_recent(cfg, conn, tiebreak=tiebreak)
         # postings pushed via POST /ingest/posting
         pipeline.classify_untagged(cfg, conn, tiebreak=tiebreak)
         if tiebreak is not None and (tiebreak.calls or tiebreak.capped):
@@ -571,6 +580,7 @@ def _scan_history_followup(report, cfg, tiebreak, new_postings: int, eligible: i
     except OSError as exc:  # best-effort, like the other state files
         console.print(f"[yellow]Could not save {SCAN_HISTORY_PATH}:[/] {escape(str(exc))}")
     _company_outcomes(report, pre or {}, now)
+    _job_drop_followup()
     top = ", ".join(f"{h['host']} {h['requests']} req / {h['jobs']} jobs" for h in entry["top_hosts"][:3])
     if top:
         console.print(f"[dim]top hosts: {escape(top)}[/]")
@@ -610,18 +620,48 @@ def _failing(last_ok: dict, now: datetime) -> set[str]:
     return {n for n, ts in last_ok.items() if (t := health._ts({"ts": ts})) and now - t > FAILING_AFTER}
 
 
-def _skipped_as_failing(last_ok: dict, now: datetime) -> set[str]:
-    """The failing companies this scan leaves out. None in a retry slot, and none when nothing at all
-    was read lately: that is a stopped worker, not dead sites."""
+def _skipped_as_failing(last_ok: dict, outcomes: list[dict], now: datetime) -> set[str]:
+    """The failing companies this scan leaves out, never one that returned jobs lately. None in a retry
+    slot, and none when nothing at all was read lately: that is a stopped worker, not dead sites."""
     failing = _failing(last_ok, now)
     retry = now.hour % DEAD_RETRY_HOURS == 0 and now.minute < 30
-    return set() if retry or len(failing) == len(last_ok) else failing
+    if retry or len(failing) == len(last_ok):
+        return set()
+    return failing - {n for e in outcomes if (t := health._ts(e)) and now - t <= FAILING_AFTER
+                      for n, (_, jobs) in (e.get("c") or {}).items() if jobs}
 
 
-def _failing_text(folder: Path, names: list[str], halted: dict, now: datetime) -> str:
+def _failing_names(folder: Path, names: list[str], halted: dict, now: datetime) -> list[str]:
     paused = {n for n, i in halted.items() if isinstance(i, dict) and "manual" in i}
-    failing = sorted(_failing(_read_json(folder / COMPANY_LAST_OK_PATH.name), now) & set(names) - paused)
+    last_ok = _read_json(folder / COMPANY_LAST_OK_PATH.name)
+    tried_long_ago = {
+        n for e in health.read_history(folder / COMPANY_OUTCOMES_PATH.name)
+        if (t := health._ts(e)) and now - t > FAILING_AFTER for n in e.get("c") or {}
+    }
+    return sorted((_failing(last_ok, now) | (tried_long_ago - set(last_ok))) & set(names) - paused)
+
+
+def _failing_text(failing: list[str]) -> str:
     return f"{len(failing)}: {', '.join(failing)}"[:500] if failing else "none"
+
+
+def _job_drop_followup() -> None:
+    drops = health.job_drops(health.read_history(COMPANY_OUTCOMES_PATH), datetime.now(timezone.utc))
+    told = _read_json(JOB_DROPS_PATH)
+    new = [n for n in sorted(drops) if n not in told]
+    text = "\n".join(f"{n}: {drops[n][0]} (7-day median {drops[n][1]:g})" for n in new)
+    sent = bool(new) and _admin_status("⚠️ Job count dropped", [("Companies", text[:1024])], 0xF1C40F)
+    now_told = {n: True for n in drops if n in told or sent}
+    if now_told != told:
+        _write_json(JOB_DROPS_PATH, now_told)
+
+
+def _log_location_rejects(classified: list[tuple[Job, Classification]]) -> None:
+    new = {(j.location or "")[:200]: f"{j.company} | {j.title}"[:200]
+           for j, c in classified if c.reject_reason == LOCATION_REASON}
+    if new:
+        seen = {k: v for k, v in _read_json(LOCATION_REJECTS_PATH).items() if k not in new} | new
+        _write_json(LOCATION_REJECTS_PATH, dict(list(seen.items())[-LOCATION_REJECTS_MAX:]))
 
 
 def _refusals(now: datetime) -> None:
@@ -1221,6 +1261,40 @@ def feedback_list(
     console.print(table)
 
 
+# ---- recall ---------------------------------------------------------------
+
+
+@app.command()
+def recall(db_path: str = typer.Option(None, "--db", help=DB_HELP)) -> None:
+    cfg = load_config()
+    try:
+        rows = json.loads((LOGS_DIR / SIMPLIFY_CACHE).read_bytes())
+    except (OSError, ValueError):
+        console.print("[yellow]No cached SimplifyJobs list yet.[/]")
+        raise typer.Exit(1)
+    now = datetime.now(timezone.utc)
+    conn = v2db.connect(db_path, ensure_schema=False)
+    try:
+        missed = recall_check.missing(conn, recall_check.listings(rows, cfg, now))
+    finally:
+        conn.close()
+    cutoff = now - recall_check.MAX_AGE
+    told = {k: v for k, v in _read_json(RECALL_REPORTED_PATH).items()
+            if (t := health._ts({"ts": v})) and t >= cutoff}
+    lines: list[str] = []
+    listed: list[Job] = []
+    for job in (j for j in missed if j.external_id not in told):
+        line = f"{_md_escape(job.company)}: {_md_escape(job.title[:100])} {job.url}"[:RECALL_MESSAGE_MAX]
+        if len("\n".join([*lines, line])) > RECALL_MESSAGE_MAX:
+            break
+        lines.append(line)
+        listed.append(job)
+    console.print(f"{len(missed)} listing(s) not stored, {len(listed)} newly reported.")
+    if listed and _admin_status("🔎 Possibly missed postings", [("Listed on SimplifyJobs", "\n".join(lines))], 0xF1C40F):
+        told.update({j.external_id: j.posted_at.isoformat() for j in listed})
+        _write_json(RECALL_REPORTED_PATH, told)
+
+
 # ---- tailor ---------------------------------------------------------------
 
 @app.command()
@@ -1700,6 +1774,9 @@ def _lane_fields(lane: str, names: list[str], now: datetime, reasons: list[str])
         reasons.append(f"{lane} scan stale")
     if cov and cov[1] and cov[0] < health.COVERAGE_MIN * cov[1]:
         reasons.append(f"{lane} coverage {cov[0]} of {cov[1]} companies")
+    failing = _failing_names(d, names, halted_all, now)
+    if failing:
+        reasons.append(f"{len(failing)} {lane} companies failing over 24 h")
     scan = _relative_time(ts, now)
     if ts is not None and last:
         scan += f" · {last.get('companies_scanned', 0)} scanned / {last.get('companies_errored', 0)} errored"
@@ -1708,7 +1785,7 @@ def _lane_fields(lane: str, names: list[str], now: datetime, reasons: list[str])
         (f"{lane} coverage", f"{cov[0]} of {cov[1]}" if cov else "n/a"),
         (f"{lane} paused (manual)", f"{n_manual}, {manual_age if manual_age == 'open-ended' else 'oldest ' + manual_age}" if n_manual else "none"),
         (f"{lane} halted", f"{len(halted)}: {', '.join(halted)}"[:1024] if halted else "none"),
-        (f"{lane} failing over 24 h", _failing_text(d, names, halted_all, now)),
+        (f"{lane} failing over 24 h", _failing_text(failing)),
     ]
 
 
@@ -1843,6 +1920,12 @@ def heartbeat(
     hist = health.read_history(SCAN_HISTORY_PATH)
     cov = _coverage(hist, halted_all, now)
     reasons = []
+    if last_scan_ts is None or now - last_scan_ts > timedelta(minutes=CRON_STALE_MINUTES):
+        reasons.append("main scan stale")
+    failing = _failing_names(
+        LOGS_DIR, [c.name for c in cfg.companies if c.ats and c.ats not in lanes], halted_all, now)
+    if failing:
+        reasons.append(f"{len(failing)} companies failing over 24 h")
     if cov and cov[1] and cov[0] < health.COVERAGE_MIN * cov[1]:
         reasons.append(f"coverage {cov[0]} of {cov[1]} companies")
     lane_fields: list[tuple[str, str]] = []
@@ -1868,8 +1951,7 @@ def heartbeat(
         ("Rate limits (last scan)", rate_text),
         ("Halted (rate limited)", f"{len(halted)}: {', '.join(halted)}"[:1024] if halted else "none"),
         ("Paused (manual)", f"{n_manual}, {manual_age if manual_age == 'open-ended' else 'oldest ' + manual_age}" if n_manual else "none"),
-        ("Failing over 24 h", _failing_text(
-            LOGS_DIR, [c.name for c in cfg.companies if c.ats and c.ats not in lanes], halted_all, now)),
+        ("Failing over 24 h", _failing_text(failing)),
         *lane_fields,
         ("LLM review (24 h)", health.llm_24h(hist, now)),
         ("Last new posting", _last_new_postings(db_path, cfg, now)),

@@ -156,6 +156,7 @@ def _beat(monkeypatch, tmp_path):
     db = str(tmp_path / "h.db")
     v2db.connect(db).close()
     cli.CRON_LOG_PATH.write_text("fired\n")
+    cli.LAST_RUN_PATH.write_text(json.dumps({"ts": datetime.now(timezone.utc).isoformat()}))
     cfg = SimpleNamespace(
         companies=[SimpleNamespace(name=f"C{i}", ats="greenhouse") for i in range(3)]
         + [SimpleNamespace(name=f"W{i}", ats="workday") for i in range(3)],

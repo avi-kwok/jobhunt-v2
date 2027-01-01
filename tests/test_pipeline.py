@@ -199,7 +199,7 @@ def test_401_disables_immediately(cfg, conn):
 
 @respx.mock
 def test_five_failed_cycles_disable_and_success_resets(cfg, conn):
-    route = respx.post(URL_A).mock(return_value=httpx.Response(500))
+    route = respx.post(URL_A).mock(return_value=httpx.Response(403))
     sid = add_sub(conn, 1, T0 - timedelta(days=1))
     FakeAdapter.JOBS = [_job(1)]
     for i in range(4):
@@ -211,7 +211,7 @@ def test_five_failed_cycles_disable_and_success_resets(cfg, conn):
     s = db.get_subscriber(conn, sid)
     assert s.fail_count == 0 and s.last_ok_at and s.status == "active"
     # five in a row now disables
-    route.mock(return_value=httpx.Response(500))
+    route.mock(return_value=httpx.Response(403))
     for i in range(5):
         FakeAdapter.JOBS = [_job(10 + i)]
         res = run_cycle(cfg, conn, T0 + timedelta(hours=4, minutes=30 * i))
@@ -272,7 +272,7 @@ def test_server_error_marks_failed_then_retries(cfg, conn):
     res = run_cycle(cfg, conn, T0)
     assert res[uid].failed == 1 and not res[uid].disabled
     assert conn.execute("SELECT status FROM deliveries").fetchone()[0] == "failed"
-    assert conn.execute("SELECT fail_count FROM subscribers").fetchone()[0] == 1
+    assert conn.execute("SELECT fail_count FROM subscribers").fetchone()[0] == 0
     route.mock(return_value=httpx.Response(204))
     res = run_cycle(cfg, conn, T0 + timedelta(minutes=30))
     assert res[uid].sent == 1
@@ -285,7 +285,7 @@ def test_stale_postings_stored_but_never_delivered(cfg, conn):
     route = respx.post(URL_A).mock(return_value=httpx.Response(204))
     add_sub(conn, 1, T0 - timedelta(days=1))
     FakeAdapter.JOBS = [
-        _job(1, title="Software Engineer Intern STALE", posted_at=T0 - timedelta(days=3)),
+        _job(1, title="Software Engineer Intern STALE", posted_at=T0 - timedelta(days=15)),
         _job(2, title="Software Engineer Intern FRESH", posted_at=T0 - timedelta(minutes=10)),
     ]
     run_cycle(cfg, conn, T0)

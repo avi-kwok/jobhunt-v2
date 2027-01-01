@@ -20,6 +20,11 @@ VOLUME_MIN_MEDIAN = 100  # below this median requests per scan, volume is not wa
 VOLUME_WINDOW = timedelta(days=7)  # history the median is taken over
 VOLUME_MIN_SCANS = 48  # prior scans with the ATS scanned, needed for a trustworthy median
 COVERAGE_MIN = 0.9  # heartbeat is not plainly healthy below this share of configured companies
+DROP_SHARE = 0.3
+DROP_MIN_MEDIAN = 10
+DROP_CURRENT = timedelta(hours=30)
+DROP_DAYS, DROP_MIN_DAYS = 7, 3
+DROP_EXEMPT = frozenset({"SimplifyJobs"})
 FAR_FUTURE = timedelta(days=1)  # a halt `since` further ahead than this is a manual pause
 
 
@@ -154,6 +159,31 @@ def alerts(history: list[dict], now: datetime) -> list[tuple[str, str, str]]:
             if base >= VOLUME_MIN_MEDIAN and row.get("requests", 0) > VOLUME_FACTOR * base:
                 out.append((f"volume:{ats}", f"{ats} request volume up",
                             f"{ats}: {row['requests']} requests this scan, 7-day {label} {base:g}"))
+    return out
+
+
+def job_drops(outcomes: list[dict], now: datetime) -> dict[str, tuple[int, float]]:
+    # best read of each period: short Workday reads are only compared through full ones
+    best: dict[str, dict[int, int]] = {}
+    for e in outcomes:
+        if (t := _ts(e)) is None:
+            continue
+        age = now - t
+        day = 0 if age <= DROP_CURRENT else 1 + (age - DROP_CURRENT) // timedelta(days=1)
+        if day > DROP_DAYS:
+            continue
+        for name, (state, jobs) in (e.get("c") or {}).items():
+            if state == "ok" and name not in DROP_EXEMPT:
+                days = best.setdefault(name, {})
+                days[day] = max(jobs, days.get(day, 0))
+    out = {}
+    for name, days in best.items():
+        current = days.pop(0, None)
+        if current is None or len(days) < DROP_MIN_DAYS:
+            continue
+        usual = statistics.median(days.values())
+        if usual >= DROP_MIN_MEDIAN and current < DROP_SHARE * usual:
+            out[name] = (current, usual)
     return out
 
 

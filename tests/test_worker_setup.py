@@ -44,13 +44,14 @@ def test_entry_guard_runs_main(tmp_path, mode):
     assert r.stdout == "RAN\n"
 
 
-def test_block_has_five_jobs_with_required_shape():
+def test_block_has_six_jobs_with_required_shape():
     out = _bash(f'render_cron_block "{HOME_DIR}"')
     lines = out.splitlines()
     assert lines[0].startswith("# BEGIN jobhunt-v2") and lines[-1] == "# END jobhunt-v2"
     jobs = [ln for ln in lines if not ln.startswith("#")]
-    assert len(jobs) == 5
-    scan, workday, beat, backup, updates = jobs
+    assert len(jobs) == 6
+    scan, workday, recall, beat, backup, updates = jobs
+    assert recall.startswith("30 15 * * * ") and "jobhunt recall >> logs/recall.log" in recall
     assert scan.startswith("*/30 * * * * cd " + HOME_DIR)
     assert "flock -n" in scan and "timeout 1800" in scan and "jobhunt scan" in scan
     assert scan.endswith(">> logs/worker.log 2>&1")

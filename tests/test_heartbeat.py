@@ -84,6 +84,7 @@ def _run_heartbeat_no_notify(monkeypatch, tmp_path, cron_age_min=None, watchlist
 
     monkeypatch.setattr(cli, "CRON_LOG_PATH", cron_log)
     monkeypatch.setattr(cli, "LAST_RUN_PATH", logs / "last_run.json")
+    (logs / "last_run.json").write_text(json.dumps({"ts": datetime.now(timezone.utc).isoformat()}))
     monkeypatch.setattr(cli, "load_config", lambda: _fake_cfg(watchlist))
     return runner.invoke(cli.app, ["heartbeat", "--no-notify", "--db", db])
 

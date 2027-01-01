@@ -149,13 +149,12 @@ criteria:
      Magna International, L3Harris, General Dynamics Mission Systems-Canada, Thales, Airbus, Lumentum, Aptiv, StandardAero, Rockwell Automation, Generac, Symbotic, Hexagon]
 
   # FRESHNESS. Only notify on postings whose own timestamp is within this many
-  # minutes. 60 comfortably covers the scan cadence (every 15-30 min) so a job
-  # posted between scans is still caught, even if a run is missed. Paired with
-  # the seen-store (dedupe), so nothing is ever notified twice. Sources without a
-  # reliable timestamp (Workday; Greenhouse reports edit-time) are always included
-  # and rely on the seen-store's "new since last scan" guarantee. Set to null/0 to
-  # disable and use the seen-store alone.
-  freshness_minutes: 2160               # 36 h; date-only postings get the whole posting day on top
+  # minutes. Boards often list a role days after dating it, so the window is 14
+  # days (as for Workday). Paired with the seen-store (dedupe), so nothing is
+  # ever notified twice. Undated postings are always included and rely on the
+  # seen-store's "new since last scan" guarantee; Greenhouse dates are edit times.
+  # Set to null/0 to disable and use the seen-store alone.
+  freshness_minutes: 20160              # 14 days; date-only postings get the whole posting day on top
 
   # LLM REVIEW (llm_tiebreak.py). Every title with a role match that passes every other
   # gate (intern/co-op, excludes, years, location, freshness) gets one Claude Haiku
@@ -218,8 +217,7 @@ politeness:
 # --force` overrides; seeding is never blocked.
 # ---------------------------------------------------------------------------
 schedule:
-  enabled: false                   # false = scan 24/7 (quiet hours OFF, 2026-07-10) — also
-                                   # closes the overnight-miss gap (8h quiet > 6h freshness)
+  enabled: false                   # false = scan 24/7 (quiet hours OFF, 2026-07-10)
   quiet_start: "21:00"             # 9:00 PM  (ignored while enabled: false)
   quiet_end: "05:00"               # 5:00 AM  (ignored while enabled: false)
   quiet_tz: "America/Los_Angeles"  # Pacific (PST/PDT), DST-aware

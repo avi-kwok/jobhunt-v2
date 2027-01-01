@@ -27,7 +27,8 @@ from .llm_tiebreak import LLM_TAG, REJECT_PREFIX, Verdict
 from .matcher import _is_remote, _is_unresolved_location
 from .models import Criteria, Job
 
-RULES_VERSION = 6
+RULES_VERSION = 7
+LOCATION_REASON = "outside CA/US"
 REJECT_MAX = 160
 
 # ---- term lists -----------------------------------------------------------
@@ -359,6 +360,8 @@ _SHARED_COUNTRY_RE = re.compile(
     re.IGNORECASE,
 )
 _CODE_RE = re.compile(r"\b[A-Z]{2}\b")
+# Amazon writes "<country code>, [region,] City": "IL, Haifa" is Israel, not Illinois.
+_AMAZON_ABROAD_RE = re.compile(r"(?!US,|CA,)[A-Z]{2},")
 # A "City, ST[ ZIP]" segment (whole location or one ';'-separated part) ending in one
 # of the omitted codes above is a US state ("Littleton, CO", "Longmont, CO 80501",
 # "Hillsboro,OR"). Multi-comma forms ("Bogota, DC, CO") don't qualify.
@@ -373,6 +376,39 @@ _STATE_CODES = (_US_CODES - {"US"}) | _CA_CODES | {
 _STATE_OR_COUNTRY = {"DE", "IN", "CO", "AR"}
 # Terms in the tier lists that are countries/provinces/regions, not cities.
 _NOT_CITIES = {"canada", "ontario", "british columbia", "quebec", "remote"}
+
+
+_BARE_CITIES = {
+    **dict.fromkeys((
+        "burnaby", "markham", "kanata", "nepean", "etobicoke", "north york", "vaughan", "richmond hill",
+        "oakville", "brampton", "gatineau", "laval", "longueuil", "saskatoon", "kelowna", "guelph",
+    ), "CA"),
+    **dict.fromkeys((
+        "sf", "south san francisco", "san mateo", "redwood city", "foster city", "milpitas", "pleasanton",
+        "emeryville", "santa monica", "culver city", "el segundo", "costa mesa", "plano", "frisco",
+        "herndon", "mclean", "chantilly", "tysons", "lehi", "huntsville", "morrisville", "livonia",
+        "dearborn", "state college", "hillsboro", "beaverton", "kirkland", "sacramento", "scottsdale",
+        "tampa", "orlando", "indianapolis", "cincinnati", "milwaukee", "omaha", "charlotte", "fort worth",
+        "tucson", "las vegas", "new orleans", "louisville", "baltimore", "bethesda", "rockville",
+        "hoboken", "waltham", "somerville",
+    ), "US"),
+}
+_PLACE_NOISE_RE = re.compile(
+    r"\b(?:office|hq|headquarters|hybrid|remote|on[\s\-]?site|in[\s\-]?office|bay|area)\b|\([^)]*\)|\s[-–—]\s",
+    re.IGNORECASE,
+)
+_TITLE_SEP_RE = re.compile(r"\s+[-–—|]\s+|\s*\(")
+_FOREIGN_CITIES = frozenset({
+    "london", "dublin", "berlin", "munich", "paris", "amsterdam", "madrid", "barcelona", "lisbon",
+    "zurich", "stockholm", "warsaw", "krakow", "prague", "bucharest", "belgrade", "sofia", "budapest",
+    "tel aviv", "bangalore", "bengaluru", "hyderabad", "pune", "gurgaon", "gurugram", "noida", "chennai",
+    "mumbai", "tokyo", "seoul", "taipei", "shanghai", "beijing", "shenzhen", "sydney", "melbourne",
+})
+
+
+def _bare_city(segment: str) -> set[str]:
+    names = [n for p in segment.split(",") if (n := _norm_city(_PLACE_NOISE_RE.sub(" ", p)))]
+    return {_BARE_CITIES[n] for n in names} if all(n in _BARE_CITIES for n in names) else set()
 
 
 # City gazetteer (GeoNames cities1000, CC BY 4.0; built by scripts/build_cities.py).
@@ -484,6 +520,9 @@ def _detect_location(location: str, rules: _Rules) -> _Loc:
             us = True
         elif found == "CA":
             ca = True
+    for seg in home:
+        found_bare = _bare_city(seg)
+        ca, us = ca or "CA" in found_bare, us or "US" in found_bare
     # "CA" is both Canada's and California's code: only a tie-breaker when nothing
     # else identified the country ("Remote - CA" -> Canada; "San Jose, CA" -> US via city).
     if "CA" in codes and not (ca or us):
@@ -505,6 +544,19 @@ def _detect_location(location: str, rules: _Rules) -> _Loc:
                       and not _is_foreign(seg) and not shared(seg)
                       for seg in re.split(r"[;|]", location))
     return _Loc(countries, cities, (foreign or any(map(shared, segments))) and not remote_here)
+
+
+def _title_place(title: str) -> _Loc:
+    parts = _TITLE_SEP_RE.split(title.rstrip(") "))
+    if len(parts) < 2:
+        return _Loc([], [], False)
+    seg = parts[-1]
+    m = _CITY_SEG_RE.match(seg)
+    found = _city_country(m.group("city"), m.group("st")) if m else None
+    named = [c for c, rx in (("CA", _CA_NAME_RE), ("US", _US_NAME_RE)) if rx.search(seg.lower())]
+    countries = [found] if found else sorted(_bare_city(seg)) or named
+    foreign = not countries and (_is_foreign(seg) or _norm_city(seg.split(",")[0]) in _FOREIGN_CITIES)
+    return _Loc(countries, [], foreign)
 
 
 # ---- term tags ("Summer 2027") ----------------------------------------------
@@ -613,9 +665,13 @@ def classify(
     years = years_required(job.description)
 
     # location
-    opaque = _is_unresolved_location(job.location)
+    unnamed = _is_unresolved_location(job.location)
     remote = _is_remote(job.location)
-    loc = _Loc([], [], False) if opaque else _detect_location(job.location or "", rules)
+    if job.source == "amazon" and _AMAZON_ABROAD_RE.match(job.location or ""):
+        loc = _Loc([], [], True)
+    else:
+        loc = _title_place(title) if unnamed else _detect_location(job.location or "", rules)
+    opaque = unnamed and not loc.countries and not loc.foreign
     # "Remote" is not a city/country; a foreign hint vetoes remote-only eligibility.
     loc_ok = opaque or bool(loc.countries) or (remote and not loc.foreign)
 
@@ -629,7 +685,7 @@ def classify(
     elif years is not None:
         reason = f"requires {years}+ years of experience"
     elif not loc_ok:
-        reason = "outside CA/US"
+        reason = LOCATION_REASON
 
     # LLM review: any title with a role match (strong or ambiguous) that passes every other
     # gate gets one call. Ambiguous-only: the verdict replaces the rules' SWE decision.

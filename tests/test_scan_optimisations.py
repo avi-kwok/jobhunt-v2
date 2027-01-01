@@ -166,7 +166,8 @@ def test_extra_sites_are_tracked_separately(tmp_path, monkeypatch):
 def test_a_failed_extra_site_is_not_recorded(tmp_path):
     serve([9] * 40)
     respx.post(_extra("campus")).mock(return_value=httpx.Response(404))
-    read(tmp_path, acme(workday_extra_sites=["campus"]))
+    with pytest.raises(httpx.HTTPStatusError):
+        read(tmp_path, acme(workday_extra_sites=["campus"]))
     assert set(recorded(tmp_path)) == {"acme/careers"}
 
 
@@ -312,7 +313,7 @@ def test_failing_companies_are_tried_once_every_three_hours(minutes):
     for hour in range(24):
         for minute in minutes:
             now = day + timedelta(hours=hour, minutes=minute, seconds=59)
-            if "dead" not in cli._skipped_as_failing({"dead": _ago(48, now), "live": _ago(1, now)}, now):
+            if "dead" not in cli._skipped_as_failing({"dead": _ago(48, now), "live": _ago(1, now)}, [], now):
                 tried.append((hour, minute))
     assert tried == [(h, minutes[0]) for h in range(0, 24, 3)]
 
@@ -320,12 +321,36 @@ def test_failing_companies_are_tried_once_every_three_hours(minutes):
 def test_only_companies_unread_for_over_24_hours_are_skipped():
     now = T0.replace(hour=1)
     last_ok = {"a": _ago(23, now), "b": _ago(25, now), "c": "junk", "d": 3, "e": _ago(24, now)}
-    assert cli._skipped_as_failing(last_ok, now) == {"b"}
+    assert cli._skipped_as_failing(last_ok, [], now) == {"b"}
 
 
 def test_after_a_worker_outage_nothing_is_skipped():
     now = T0.replace(hour=1)
-    assert cli._skipped_as_failing({"a": _ago(30, now), "b": _ago(72, now)}, now) == set()
+    assert cli._skipped_as_failing({"a": _ago(30, now), "b": _ago(72, now)}, [], now) == set()
+
+
+def test_a_company_that_returned_jobs_lately_is_not_skipped():
+    now = T0.replace(hour=1)
+    last_ok = dict.fromkeys(["partial", "empty", "old", "undated"], _ago(48, now)) | {"live": _ago(1, now)}
+    outcomes = [
+        {"ts": _ago(25, now), "c": {"old": ["err:ReadTimeout", 5]}},
+        {"ts": "junk", "c": {"undated": ["err:ReadTimeout", 5]}},
+        {"ts": _ago(24, now), "c": {"partial": ["err:HTTP 404", 5], "empty": ["err:HTTP 404", 0]}},
+        {"ts": _ago(1, now), "c": {"partial": ["skip_deadline", 0]}},
+        {"ts": _ago(1, now)},
+    ]
+    assert cli._skipped_as_failing(last_ok, outcomes, now) == {"empty", "old", "undated"}
+
+
+@pytest.mark.parametrize("jobs,tried", [(3, True), (0, False)])
+def test_scheduled_scan_keeps_reading_a_partly_failing_company(tmp_path, monkeypatch, jobs, tried):
+    at = T0.replace(hour=1)
+    lane = tmp_path / "workday"
+    lane.mkdir()
+    (lane / "company_outcomes.jsonl").write_text(
+        json.dumps({"ts": _ago(1, at), "c": {"W0": ["err:HTTP 404", jobs]}}) + "\n")
+    fetched, _, _ = _run_scan(monkeypatch, tmp_path, at=at, last_ok={"W0": _ago(25, at), "W1": _ago(1, at)})
+    assert ("W0" in fetched) is tried
 
 
 def test_scan_skips_a_failing_company_with_its_own_state(tmp_path, monkeypatch):

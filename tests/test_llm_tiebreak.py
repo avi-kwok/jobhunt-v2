@@ -293,7 +293,7 @@ def test_classified_once_for_three_subscribers(cfg, conn):
         job("Systems Engineer Intern", company="Acme", i=1, posted_at=T0),
         job("Software Engineer Intern", company="Acme", i=2, posted_at=T0),
         # stale ambiguous posting: tagged stale at ingest, never reaches the LLM
-        job("Integration Engineer Intern", company="Acme", i=3, posted_at=T0 - timedelta(days=3)),
+        job("Integration Engineer Intern", company="Acme", i=3, posted_at=T0 - timedelta(days=15)),
     ]
     client = FakeClient(resp(True, "devops platform"))
     tb = make_tb(client)

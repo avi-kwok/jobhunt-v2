@@ -18,11 +18,11 @@ from typing import Callable
 from . import crypto, db, scheduler, webhooks
 from .adapters import base, workday
 from .adapters.base import get_adapter
-from .classify import RULES_VERSION, Classification, classify
+from .classify import LOCATION_REASON, RULES_VERSION, Classification, classify
 from .llm_tiebreak import TieBreaker
 from .match import matches, sort_key
 from .matcher import _is_unresolved_location, dedupe_by_uid, is_fresh
-from .models import AppConfig, Job, PolitenessConfig
+from .models import AppConfig, CompanyConfig, Job, PolitenessConfig
 from .notifier import DiscordHTTPError, DiscordNotifier, MAX_EMBEDS_PER_MESSAGE, alert_embed
 from .security import redact
 
@@ -30,6 +30,7 @@ MAX_ALERTS_PER_SUBSCRIBER_PER_CYCLE = 30
 STALE_REASON = "stale (older than freshness window at ingest)"
 FIRST_SCAN_REASON = "first scan of a newly tracked board (posting age unknown or over 24h)"
 FIRST_SCAN_MAX_AGE = timedelta(hours=24)
+RETAG_MAX_AGE = timedelta(hours=48)
 # Sources whose posted_at is a last-edit or republish time, not when the role went up: an
 # old role edited today looks new, so a board's first scan never trusts them.
 _EDIT_TIME_SOURCES = frozenset({"greenhouse", "digitalrecruiters"})
@@ -111,6 +112,7 @@ def ingest(
     stats = base.begin_scan()
     t0 = time.monotonic()
     fresh_by_idx: dict[int, list[Job]] = {}
+    read_before = db.meta_keys(conn, "read:")
     for out in scheduler.fetch_concurrently(
         companies, pol, fetch, report, deadline_seconds=deadline_seconds
     ):
@@ -128,13 +130,21 @@ def ingest(
             "jobs": len(jobs), "error": out.error_class,
             "ats": out.company.ats,
         })
+        names = out.company.simplify_companies or [out.company.name]
+        unread = {_read_key(out.company, n) for n in names} - read_before
         if not jobs:
+            _mark_read(conn, out, unread)
             continue
         db.touch_postings(conn, [j.uid for j in jobs], now=now)
         stale: list[tuple[str, Classification]] = []
         fresh: list[Job] = []
         new_jobs = db.insert_new_postings(conn, jobs, seen_at=seen_at)
-        new_board = _new_boards(conn, new_jobs, seen_at)
+        # a board read OK before is known even if it has never listed anything; an extra
+        # Workday site can fail on its own, so only the main site counts
+        new_board = {
+            k for k in _new_boards(conn, new_jobs, seen_at)
+            if _read_key(out.company, k[1]) not in read_before or k[2] not in (None, out.company.site)
+        }
         for job in new_jobs:
             if not is_fresh(job, cfg.criteria.freshness_minutes, now=now):
                 reason = STALE_REASON
@@ -148,6 +158,7 @@ def ingest(
                 Classification(eligible=False, reject_reason=reason, rules_version=RULES_VERSION),
             ))
         db.upsert_tags_many(conn, stale)
+        _mark_read(conn, out, unread)
         fresh_by_idx[out.idx] = fresh
     report.ingest_seconds = time.monotonic() - t0
     report.hosts = stats.snapshot()
@@ -169,6 +180,17 @@ def ingest(
 def _board_key(job: Job) -> tuple[str, str, str | None]:
     site = workday.site_of(job.url) if job.source == "workday" else None
     return (job.source, job.company, site)
+
+
+def _read_key(company: CompanyConfig, name: str) -> str:
+    c = company
+    return "read:" + "|".join(str(x or "") for x in (c.ats, name, c.slug, c.host, c.tenant, c.wd, c.site))
+
+
+def _mark_read(conn: db.Conn, out: scheduler.Outcome, unread: set[str]) -> None:
+    if not out.errors and not out.error_class:
+        for key in unread:
+            db.set_meta(conn, key, db.utcnow_iso())
 
 
 def _new_boards(conn: db.Conn, new_jobs: list[Job], seen_at: str) -> set[tuple]:
@@ -247,6 +269,15 @@ def classify_untagged(
                 eligible=False, reject_reason=STALE_REASON, rules_version=RULES_VERSION)))
     db.upsert_tags_many(conn, items)
     return len(items)
+
+
+def retag_recent(
+    cfg: AppConfig, conn: db.Conn, *, now: datetime | None = None, tiebreak: TieBreaker | None = None,
+) -> int:
+    since = db.to_iso((now or datetime.now(timezone.utc)) - RETAG_MAX_AGE)
+    jobs = [db.job_from_row(r) for r in db.rejected_rows(conn, LOCATION_REASON, RULES_VERSION, since)]
+    db.upsert_tags_many(conn, [(j.uid, classify(j, cfg.criteria, cfg.location_tiers, tiebreak)) for j in jobs])
+    return len(jobs)
 
 
 # ---- stage 3: match -------------------------------------------------------

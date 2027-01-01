@@ -14,7 +14,8 @@ REMOTE_KEYWORDS = ("remote",)
 # "Flexible - Any SpaceX Site". We must not silently drop these on the location
 # gate (one of those places may be a good city); keep them.
 _UNRESOLVED_LOCATION_RE = re.compile(
-    r"^\s*(multiple locations|\d+\s+locations?|flexible"
+    r"^\s*(multiple (?:locations|cities)|\d+\s+locations?|flexible"
+    r"|in[\s\-]?office|hybrid|on[\s\-]?site|headquarters|hq"
     r"|(?:flexible\s*[-–:]?\s*)?any\b[^,;]*\bsites?)\s*$",
     re.IGNORECASE,
 )

@@ -202,10 +202,10 @@ class _Trace(httpx.Client):
         super().__init__()
         self.outcomes = list(outcomes)
 
-    def request(self, method, url, extensions=None, **kwargs):
+    def send(self, request, **kwargs):
         opened, outcome = self.outcomes.pop(0)
         if opened:
-            extensions["trace"]("connection.connect_tcp.started", {})
+            request.extensions["trace"]("connection.connect_tcp.started", {})
         if isinstance(outcome, Exception):
             raise outcome
         return outcome

@@ -130,7 +130,7 @@ pg_dump --version
 ```
 
 8. Confirm cron: `crontab -l` shows a block between `# BEGIN jobhunt-v2` and `# END jobhunt-v2`:
-   scan every 30 min, Workday scan hourly at minute 7, heartbeat daily 16:00 UTC, backup daily 09:00 UTC,
+   scan every 30 min, Workday scan hourly at minute 7, missed-listing check daily 15:30 UTC, heartbeat daily 16:00 UTC, backup daily 09:00 UTC,
    update notes every 10 min. After 30 minutes `tail ~/jobhunt-v2/logs/worker.log` shows a scan; the Workday
    scan logs to `logs/workday/worker.log`.
 
@@ -164,6 +164,9 @@ with a private manage link appears in that channel. Open it and press **Activate
   `eightfold_cookies_<host>.txt` holds the cookies of one Eightfold site, kept between scheduled scans.
   To reset them: `rm ~/jobhunt-v2/logs/eightfold_cookies_*.txt` (safe at any time; the next scheduled scan
   makes new ones, and its first requests may get a 429 that the retry handles).
+- **Missed listings**: "Possibly missed postings" in the admin channel lists SimplifyJobs rows with no stored
+  posting (`logs/recall.log`; run by hand with `.venv/bin/jobhunt recall`; reported ids are kept in
+  `logs/recall_reported.json`). A listing can also appear because SimplifyJobs links a different id or URL.
 - **Workday lane**: Workday boards (`politeness.separate_ats` in `config.yaml`) are skipped by the 30-minute scan and
   fetched by their own hourly cron line, `jobhunt scan --ats workday`, so its slow paced pass never delays other
   alerts. Its state lives in `logs/workday/` (`last_run.json`, `scan_history.jsonl`, `halted_companies.json`,
